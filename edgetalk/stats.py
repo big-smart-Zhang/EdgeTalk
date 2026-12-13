@@ -1,0 +1,428 @@
+"""Statistical inference: distance-stratified support test, dual-end Neff, and B2 hotspots."""
+
+from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import math
+from multiprocessing import get_context
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+from scipy import sparse
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.stats import norm
+
+from .spatial import ProductGraphGeometry, SpatialGraph, cg_solve
+
+
+def bh_fdr(pvalues: Sequence[float] | np.ndarray) -> np.ndarray:
+    """Benjamini-Hochberg adjusted p-values, preserving NaN entries."""
+    p = np.asarray(pvalues, dtype=float)
+    q = np.full(p.shape, np.nan, dtype=float)
+    valid = np.isfinite(p)
+    if not np.any(valid):
+        return q
+    pv = np.clip(p[valid], 0.0, 1.0)
+    order = np.argsort(pv)
+    ranked = pv[order]
+    adj = ranked * len(ranked) / np.arange(1, len(ranked) + 1)
+    adj = np.minimum.accumulate(adj[::-1])[::-1]
+    restored = np.empty_like(adj)
+    restored[order] = np.minimum(adj, 1.0)
+    q[valid] = restored
+    return q
+
+
+def _distance_bins(distance: np.ndarray, n_bins: int) -> Tuple[np.ndarray, np.ndarray]:
+    cutpoints = np.unique(np.quantile(distance, np.linspace(0.0, 1.0, int(n_bins) + 1)))
+    if len(cutpoints) < 2:
+        return np.zeros(len(distance), dtype=np.int16), np.asarray([distance.min(), distance.max()])
+    labels = np.searchsorted(cutpoints[1:-1], distance, side="right").astype(np.int16)
+    return labels, cutpoints
+
+
+def _stratified_moments(
+    values: np.ndarray,
+    bin_labels: np.ndarray,
+    n_global: np.ndarray,
+    n_observed: np.ndarray,
+) -> Tuple[float, float]:
+    sums = np.bincount(bin_labels, weights=values, minlength=len(n_global))
+    sums_sq = np.bincount(bin_labels, weights=values * values, minlength=len(n_global))
+    means = sums / np.maximum(n_global, 1)
+    sample_var = np.maximum(
+        (sums_sq - sums * sums / np.maximum(n_global, 1)) / np.maximum(n_global - 1, 1),
+        0.0,
+    )
+    expected = float(np.dot(n_observed, means))
+    variance = float(np.sum(n_observed * (1.0 - n_observed / np.maximum(n_global, 1)) * sample_var))
+    return expected, max(variance, 0.0)
+
+
+def _stratified_permutation_indices(
+    bin_labels: np.ndarray,
+    n_observed: np.ndarray,
+    n_permutations: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    width = int(n_observed.sum())
+    samples = np.empty((n_permutations, width), dtype=np.int32)
+    offset = 0
+    for bin_id, n_sample in enumerate(n_observed.astype(int)):
+        if n_sample == 0:
+            continue
+        candidates = np.flatnonzero(bin_labels == bin_id)
+        for perm in range(n_permutations):
+            samples[perm, offset : offset + n_sample] = rng.choice(candidates, n_sample, replace=False)
+        offset += n_sample
+    return samples
+
+
+def direct_edge_support_test(
+    sender_matrix: np.ndarray,
+    receiver_matrix: np.ndarray,
+    sender_features: Sequence[str],
+    receiver_features: Sequence[str],
+    pairs: Sequence[Tuple[str, str]],
+    *,
+    labels: Sequence[str],
+    graph: SpatialGraph,
+    sender_cluster: str,
+    receiver_cluster: str,
+    distance_bins: int = 20,
+    n_permutations: int = 1000,
+    seed: int = 123,
+    n_jobs: int = 1,
+) -> pd.DataFrame:
+    """Distance-stratified direct-edge Monte Carlo support test outputting both raw and BH p-values."""
+    cols = [
+        "sender_feature", "receiver_feature", "support_status", "support_total",
+        "support_null_mean", "support_null_sd", "support_delta",
+        "support_fold_enrichment", "support_z", "support_p_analytic",
+        "support_p_mc", "support_p_bh",
+    ]
+    unique_pairs = list(dict.fromkeys((str(s), str(r)) for s, r in pairs))
+    if not unique_pairs:
+        return pd.DataFrame(columns=cols)
+
+    lab = np.asarray(labels, dtype=str)
+    src = graph.edge_source
+    dst = graph.edge_target
+    dist = graph.edge_distance
+    obs_idx = np.flatnonzero((lab[src] == str(sender_cluster)) & (lab[dst] == str(receiver_cluster)))
+
+    if obs_idx.size == 0 or src.size == 0:
+        rows = [
+            {
+                "sender_feature": s, "receiver_feature": r,
+                "support_status": "not_testable_no_direct_edges",
+                "support_total": np.nan, "support_null_mean": np.nan, "support_null_sd": np.nan,
+                "support_delta": np.nan, "support_fold_enrichment": np.nan, "support_z": np.nan,
+                "support_p_analytic": np.nan, "support_p_mc": np.nan, "support_p_bh": np.nan,
+            }
+            for s, r in unique_pairs
+        ]
+        return pd.DataFrame(rows, columns=cols)
+
+    s_idx = {str(f): i for i, f in enumerate(sender_features)}
+    r_idx = {str(f): i for i, f in enumerate(receiver_features)}
+    bin_labels, _ = _distance_bins(dist, int(distance_bins))
+    n_bins = int(bin_labels.max()) + 1
+    n_global = np.bincount(bin_labels, minlength=n_bins).astype(float)
+    n_obs = np.bincount(bin_labels[obs_idx], minlength=n_bins).astype(float)
+
+    rng = np.random.default_rng(int(seed))
+    samples = (
+        _stratified_permutation_indices(bin_labels, n_obs, int(n_permutations), rng)
+        if int(n_permutations) > 0
+        else None
+    )
+
+    s_mat = sender_matrix.tocsc() if sparse.issparse(sender_matrix) else np.asarray(sender_matrix, dtype=float)
+    r_mat = receiver_matrix.tocsc() if sparse.issparse(receiver_matrix) else np.asarray(receiver_matrix, dtype=float)
+    s_cache: Dict[str, np.ndarray] = {}
+    r_cache: Dict[str, np.ndarray] = {}
+    for s_f, r_f in unique_pairs:
+        if s_f in s_idx and s_f not in s_cache:
+            col = s_mat[:, s_idx[s_f]]
+            s_cache[s_f] = col.toarray().ravel().astype(float) if sparse.issparse(col) else np.asarray(col, dtype=float).ravel()
+        if r_f in r_idx and r_f not in r_cache:
+            col = r_mat[:, r_idx[r_f]]
+            r_cache[r_f] = col.toarray().ravel().astype(float) if sparse.issparse(col) else np.asarray(col, dtype=float).ravel()
+
+    def _score(pair: Tuple[str, str]) -> Dict[str, Any]:
+        s_f, r_f = pair
+        if s_f not in s_cache or r_f not in r_cache:
+            return {
+                "sender_feature": s_f, "receiver_feature": r_f,
+                "support_status": "missing_feature",
+                "support_total": np.nan, "support_null_mean": np.nan, "support_null_sd": np.nan,
+                "support_delta": np.nan, "support_fold_enrichment": np.nan, "support_z": np.nan,
+                "support_p_analytic": np.nan, "support_p_mc": np.nan,
+            }
+        vals = s_cache[s_f][src] * r_cache[r_f][dst]
+        obs = float(vals[obs_idx].sum())
+        exp, var = _stratified_moments(vals, bin_labels, n_global, n_obs)
+        sd = math.sqrt(var)
+        z = (obs - exp) / sd if sd > 0 else np.nan
+        p_an = float(norm.sf(z)) if np.isfinite(z) else (0.0 if obs > exp else 1.0)
+        p_mc = np.nan
+        if samples is not None:
+            null_scores = vals[samples].sum(axis=1)
+            p_mc = (1.0 + np.count_nonzero(null_scores >= obs)) / (int(n_permutations) + 1.0)
+        return {
+            "sender_feature": s_f,
+            "receiver_feature": r_f,
+            "support_status": "ok",
+            "support_total": obs,
+            "support_null_mean": exp,
+            "support_null_sd": sd,
+            "support_delta": obs - exp,
+            "support_fold_enrichment": obs / exp if exp > 0 else np.nan,
+            "support_z": z,
+            "support_p_analytic": p_an,
+            "support_p_mc": p_mc,
+        }
+
+    if int(n_jobs) <= 1:
+        rows = [_score(p) for p in unique_pairs]
+    else:
+        with ThreadPoolExecutor(max_workers=int(n_jobs)) as pool:
+            rows = list(pool.map(_score, unique_pairs))
+
+    df = pd.DataFrame(rows)
+    base_p = df["support_p_mc"] if int(n_permutations) > 0 else df["support_p_analytic"]
+    df["support_p_bh"] = bh_fdr(base_p)
+    return df.loc[:, cols]
+
+
+def effective_count(weights: np.ndarray) -> float:
+    """Kish effective sample size (sum w)^2 / sum(w^2) of nonnegative marginal weights."""
+    v = np.asarray(weights, dtype=float).ravel()
+    sq = float(v @ v)
+    return float(v.sum()) ** 2 / sq if sq > 0.0 else 0.0
+
+
+def evaluate_gate(
+    btes: float,
+    support_p: float,
+    transport: csr_matrix,
+    n_sender: int,
+    n_receiver: int,
+    *,
+    p_cutoff: float = 0.05,
+    min_neff: float = 10.0,
+    min_neff_fraction: float = 0.001,
+) -> Dict[str, Any]:
+    """Evaluate dual-end OT-Neff and the unified global significance gate."""
+    mat = csr_matrix(transport)
+    if mat.shape != (n_sender, n_receiver):
+        raise ValueError("Transport matrix shape does not match (n_sender, n_receiver).")
+    s_neff = effective_count(np.asarray(mat.sum(axis=1)).ravel())
+    r_neff = effective_count(np.asarray(mat.sum(axis=0)).ravel())
+    s_thr = max(float(min_neff), float(min_neff_fraction) * n_sender)
+    r_thr = max(float(min_neff), float(min_neff_fraction) * n_receiver)
+    passed_support = bool(np.isfinite(support_p) and support_p < float(p_cutoff))
+    passed_neff = bool(s_neff > s_thr and r_neff > r_thr)
+    passed = bool(np.isfinite(btes) and btes > 0.0 and passed_support and passed_neff)
+    return {
+        "sender_neff": s_neff,
+        "receiver_neff": r_neff,
+        "sender_neff_threshold": s_thr,
+        "receiver_neff_threshold": r_thr,
+        "passed_support": passed_support,
+        "passed_neff": passed_neff,
+        "passed_gate": passed,
+    }
+
+
+def _scan_b2_components(
+    node_mass: np.ndarray,
+    smoothed_expected: np.ndarray,
+    total_mass: float,
+    geometry: ProductGraphGeometry,
+    *,
+    intensity_quantile: float = 0.80,
+    return_components: bool = True,
+) -> Tuple[float, List[Dict[str, Any]]]:
+    """Smooth node mass on 4D product graph and extract positive-residual hotspot components."""
+    if total_mass <= 0.0 or geometry.n_nodes == 0:
+        return 0.0, []
+    smoothed = cg_solve(geometry.smoothing_operator, node_mass)
+    residual = smoothed - smoothed_expected
+    intensity = smoothed / np.maximum(geometry.smoothed_opportunity, 1e-14)
+    thr = float(np.quantile(intensity, intensity_quantile))
+    active_ids = np.flatnonzero((intensity >= thr) & (residual > 0.0))
+    if active_ids.size == 0:
+        return 0.0, []
+
+    n_comp, comp_lab = connected_components(
+        geometry.adjacency[active_ids][:, active_ids], directed=False, return_labels=True
+    )
+    scores = np.bincount(comp_lab, weights=residual[active_ids] / total_mass, minlength=n_comp)
+    max_val = float(scores.max())
+    if not return_components:
+        return max_val, []
+    order = np.argsort(-scores, kind="stable")
+    comps = [
+        {"node_ids": active_ids[comp_lab == cid], "statistic": float(scores[cid])}
+        for cid in order
+    ]
+    return max_val, comps
+
+
+_B2_FORK_CTX: Dict[str, Any] = {}
+
+
+def _b2_null_worker(seed_int: int) -> float:
+    ctx = _B2_FORK_CTX
+    rng = np.random.default_rng(seed_int)
+    edge_to_node = ctx["edge_to_node"]
+    selected = []
+    weights = []
+    for pos_pool, w_pos in ctx["bin_data"]:
+        selected.append(rng.choice(pos_pool, size=w_pos.size, replace=False))
+        weights.append(rng.permutation(w_pos))
+    if selected:
+        sel_all = np.concatenate(selected)
+        w_all = np.concatenate(weights)
+        null_node_mass = np.bincount(edge_to_node[sel_all], weights=w_all, minlength=ctx["n_nodes"])
+    else:
+        null_node_mass = np.zeros(ctx["n_nodes"], dtype=np.float64)
+    stat, _ = _scan_b2_components(
+        null_node_mass,
+        ctx["smoothed_expected"],
+        ctx["total_mass"],
+        ctx["geometry"],
+        intensity_quantile=ctx["intensity_quantile"],
+        return_components=False,
+    )
+    return stat
+
+
+def test_b2(
+    transport: csr_matrix,
+    geometry: ProductGraphGeometry,
+    *,
+    n_null: int = 999,
+    seed: int = 20261110,
+    p_cutoff: float = 0.05,
+    min_sender_cells: int = 3,
+    min_receiver_cells: int = 3,
+    intensity_quantile: float = 0.80,
+    n_jobs: int = 1,
+) -> Dict[str, Any]:
+    """Run shared B2 local spatial hotspot test on one transport matrix."""
+    if geometry.n_nodes == 0 or geometry.edge_rows.size == 0:
+        return {"global_pvalue": float("nan"), "observed_max_statistic": 0.0, "significant": False, "n_components": 0, "components": []}
+
+    mat = csr_matrix(transport)
+    edge_weights = np.asarray(mat[geometry.edge_rows, geometry.edge_cols]).ravel().astype(np.float64)
+    total_mass = float(edge_weights.sum())
+    if total_mass <= 0.0:
+        return {"global_pvalue": float("nan"), "observed_max_statistic": 0.0, "significant": False, "n_components": 0, "components": []}
+
+    bin_count = np.bincount(geometry.edge_bins, minlength=geometry.n_bins)
+    bin_mass = np.bincount(geometry.edge_bins, weights=edge_weights, minlength=geometry.n_bins)
+    bin_mean = bin_mass / np.maximum(bin_count, 1)
+    expected_node = np.bincount(
+        geometry.edge_to_node, weights=bin_mean[geometry.edge_bins], minlength=geometry.n_nodes
+    )
+    smoothed_expected = cg_solve(geometry.smoothing_operator, expected_node)
+
+    obs_node_mass = np.bincount(geometry.edge_to_node, weights=edge_weights, minlength=geometry.n_nodes)
+    obs_max, raw_comps = _scan_b2_components(
+        obs_node_mass, smoothed_expected, total_mass, geometry, intensity_quantile=intensity_quantile
+    )
+
+    # Pre-group accessible edges by distance bin and positive weights for stratified null.
+    bin_positions: List[np.ndarray] = []
+    bin_pos_weights: List[np.ndarray] = []
+    for b in range(geometry.n_bins):
+        pos_in_bin = np.flatnonzero(geometry.edge_bins == b)
+        w_in_bin = edge_weights[pos_in_bin]
+        nz = w_in_bin > 0.0
+        if np.any(nz):
+            bin_positions.append(pos_in_bin)
+            bin_pos_weights.append(w_in_bin[nz])
+
+    child_seeds = [int(s.generate_state(1)[0]) for s in np.random.SeedSequence(int(seed)).spawn(int(n_null))]
+
+    _B2_FORK_CTX.clear()
+    _B2_FORK_CTX.update({
+        "n_nodes": geometry.n_nodes,
+        "edge_to_node": geometry.edge_to_node,
+        "bin_data": list(zip(bin_positions, bin_pos_weights)),
+        "smoothed_expected": smoothed_expected,
+        "total_mass": total_mass,
+        "geometry": geometry,
+        "intensity_quantile": intensity_quantile,
+    })
+
+    if int(n_jobs) <= 1 or int(n_null) <= 1:
+        null_stats = np.asarray([_b2_null_worker(s) for s in child_seeds], dtype=np.float64)
+    else:
+        try:
+            mp_ctx = get_context("fork")
+            with ProcessPoolExecutor(max_workers=int(n_jobs), mp_context=mp_ctx) as pool:
+                null_stats = np.asarray(list(pool.map(_b2_null_worker, child_seeds)), dtype=np.float64)
+        except ValueError:
+            with ThreadPoolExecutor(max_workers=int(n_jobs)) as pool:
+                null_stats = np.asarray(list(pool.map(_b2_null_worker, child_seeds)), dtype=np.float64)
+
+    global_p = float((1 + np.count_nonzero(null_stats >= obs_max)) / (int(n_null) + 1))
+
+    # Filter significant local hotspot components (preserving original 1-based scan_rank).
+    sig_components: List[Dict[str, Any]] = []
+    for scan_rank, comp in enumerate(raw_comps, start=1):
+        p_comp = float((1 + np.count_nonzero(null_stats >= comp["statistic"])) / (int(n_null) + 1))
+        if p_comp > float(p_cutoff):
+            continue
+        node_set = np.zeros(geometry.n_nodes, dtype=bool)
+        node_set[comp["node_ids"]] = True
+        edge_mask = node_set[geometry.edge_to_node] & (edge_weights > 0.0)
+        if not np.any(edge_mask):
+            continue
+        s_local = np.unique(geometry.edge_rows[edge_mask])
+        r_local = np.unique(geometry.edge_cols[edge_mask])
+        if s_local.size < int(min_sender_cells) or r_local.size < int(min_receiver_cells):
+            continue
+        s_obs = geometry.sender_indices[s_local]
+        r_obs = geometry.receiver_indices[r_local]
+        sig_components.append({
+            "scan_rank": scan_rank,
+            "statistic": float(comp["statistic"]),
+            "pvalue": p_comp,
+            "n_nodes": int(comp["node_ids"].size),
+            "n_sender": int(s_obs.size),
+            "n_receiver": int(r_obs.size),
+            "total_mass": float(edge_weights[edge_mask].sum()),
+            "mass_fraction": float(edge_weights[edge_mask].sum() / total_mass),
+            "node_ids": comp["node_ids"].astype(np.int64),
+            "sender_local_indices": s_local.astype(np.int64),
+            "receiver_local_indices": r_local.astype(np.int64),
+            "sender_obs_indices": s_obs.astype(np.int64),
+            "receiver_obs_indices": r_obs.astype(np.int64),
+            "edge_sender_local": geometry.edge_rows[edge_mask].astype(np.int64),
+            "edge_receiver_local": geometry.edge_cols[edge_mask].astype(np.int64),
+            "edge_weights": edge_weights[edge_mask].astype(float),
+        })
+
+    return {
+        "global_pvalue": global_p,
+        "observed_max_statistic": float(obs_max),
+        "significant": bool(len(sig_components) > 0),
+        "n_components": len(sig_components),
+        "components": sig_components,
+    }
+
+
+__all__ = [
+    "bh_fdr",
+    "direct_edge_support_test",
+    "effective_count",
+    "evaluate_gate",
+    "test_b2",
+]

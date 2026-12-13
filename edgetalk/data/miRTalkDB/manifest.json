@@ -1,0 +1,26 @@
+{
+  "database": "miRTalkDB",
+  "version": "unversioned",
+  "resources": {
+    "evbiog_genes.csv": {
+      "bytes": 865,
+      "sha256": "87aad3f01e3076a928ba6eeb2691ae4ff89e9b17748ff65258872c3ec35e1b2c"
+    },
+    "mir2tar.csv.gz": {
+      "bytes": 33995634,
+      "sha256": "5cd63e563801d5f06b0fd8b7c0db5fdfac1746854a195dc06a6be3a2ef01462e"
+    },
+    "mir_info.csv": {
+      "bytes": 731972,
+      "sha256": "855f34dbdb350e1b124c4bb7d2d7f161d609ff9754ece28fbe2cbdf6d4b9ebf7"
+    },
+    "risc_genes.csv": {
+      "bytes": 433,
+      "sha256": "e2a80997ca40fc3c0ce488241a56eba541d72ae724a125cb0efa8ca385decc2d"
+    },
+    "ritac_genes.csv": {
+      "bytes": 517,
+      "sha256": "db6a068b9dda2934d4cccb393ec008adf3145d3b39bcbd705e68764a188d02c2"
+    }
+  }
+}

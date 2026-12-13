@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edgetalk"
+version = "1.0.0"
+description = "Unified spatial boundary-focused cell-cell communication inference across ligand-receptor, metabolite-sensor, and miRNA-target modalities."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+keywords = [
+    "spatial transcriptomics",
+    "cell-cell communication",
+    "optimal transport",
+    "tissue boundary",
+    "ligand-receptor",
+    "metabolite-sensor",
+    "miRNA",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=1.23",
+    "scipy>=1.10",
+    "pandas>=2.0",
+    "anndata>=0.9",
+    "matplotlib>=3.7",
+    "contourpy>=1.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/big-smart-Zhang/EdgeTalk"
+Repository = "https://github.com/big-smart-Zhang/EdgeTalk"
+
+[project.scripts]
+edgetalk = "edgetalk.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["edgetalk*"]
+
+[tool.setuptools.package-data]
+edgetalk = [
+    "data/CellTalkDB/*/*.csv",
+    "data/mebocost_db/*/*.tsv",
+    "data/miRTalkDB/*.csv",
+    "data/miRTalkDB/*.csv.gz",
+    "data/miRTalkDB/*.json",
+]

@@ -87,6 +87,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         modality=args.modality,
         species=args.species,
         spatial_key=args.spatial_key,
+        spatial_unit=args.spatial_unit,
+        um_per_pixel=args.um_per_pixel,
         dis_thr=dis_thr,
         k_for_graph=args.k_for_graph,
         support_adjustment=args.support_adjustment,
@@ -160,6 +162,8 @@ def _cmd_distance(args: argparse.Namespace) -> int:
         target_cluster=args.target_cluster,
         reference_cluster=args.reference_cluster,
         spatial_key=args.spatial_key,
+        spatial_unit=args.spatial_unit,
+        um_per_pixel=args.um_per_pixel,
         bins=bins,
     )
     out_csv = Path(args.out_csv)
@@ -184,8 +188,12 @@ def _cmd_plot(args: argparse.Namespace) -> int:
         if not args.h5ad:
             raise ValueError("--h5ad is required for spatial plots.")
         adata = ad.read_h5ad(args.h5ad)
+        plot_unit = args.spatial_unit if args.spatial_unit is not None else run_res.parameters.get("spatial_unit", "auto")
+        plot_upp = args.um_per_pixel if args.um_per_pixel is not None else run_res.parameters.get("um_per_pixel", None)
         smooth_kw = dict(
             spatial_key=run_res.spatial_key,
+            spatial_unit=plot_unit,
+            um_per_pixel=plot_upp,
             sigma_um=args.sigma_um,
             grid_um=args.grid_um,
             min_local_density=args.min_local_density,
@@ -233,9 +241,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--cluster-key", required=True, help="adata.obs column defining cell types / regions")
     r.add_argument("--modality", default="lr", choices=("lr", "metabolite", "mirna"))
     r.add_argument("--species", default="human", choices=("human", "mouse"))
-    r.add_argument("--spatial-key", default="spatial_um")
+    r.add_argument("--spatial-key", default=None, help="adata.obsm coordinate key (default: auto spatial_um/nm/mm/spatial)")
+    r.add_argument("--spatial-unit", default="auto", choices=("auto", "um", "nm", "mm", "pixel"), help="Coordinate unit (default: auto)")
+    r.add_argument("--um-per-pixel", type=float, default=None, help="Micrometers per pixel/grid unit (e.g., 0.5 for Stereo-seq DNB)")
     r.add_argument("--direction", action="append", help="Directed pair 'Sender->Receiver' (repeatable; default all off-diagonal)")
-    r.add_argument("--dis-thr", default=None, help="Spatial cutoff in coordinate units or 'none' (default: auto by modality)")
+    r.add_argument("--dis-thr", default=None, help="Spatial cutoff in μm or 'none' (default: auto by modality)")
     r.add_argument("--k-for-graph", type=int, default=10)
     r.add_argument("--support-adjustment", default="bh", choices=("bh", "raw"))
     r.add_argument("--support-permutations", type=int, default=None)
@@ -274,7 +284,9 @@ def build_parser() -> argparse.ArgumentParser:
     dist.add_argument("--cluster-key", required=True)
     dist.add_argument("--target-cluster", required=True)
     dist.add_argument("--reference-cluster", required=True)
-    dist.add_argument("--spatial-key", default="spatial_um")
+    dist.add_argument("--spatial-key", default=None)
+    dist.add_argument("--spatial-unit", default="auto", choices=("auto", "um", "nm", "mm", "pixel"))
+    dist.add_argument("--um-per-pixel", type=float, default=None)
     dist.add_argument("--bins", default="0,25,50,100,200,inf")
     dist.add_argument("--out-csv", required=True)
     dist.add_argument("--pdf", default=None)
@@ -290,6 +302,8 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--receiver-feature", default=None)
     pl.add_argument("--feature", default=None)
     pl.add_argument("--module-genes", default=None, help="Comma-separated gene list for module score hotspot")
+    pl.add_argument("--spatial-unit", default=None, choices=("auto", "um", "nm", "mm", "pixel"))
+    pl.add_argument("--um-per-pixel", type=float, default=None)
     pl.add_argument("--sigma-um", type=float, default=20.0, help="Gaussian smoothing sigma in um (default: 20)")
     pl.add_argument("--grid-um", type=float, default=10.0, help="Grid bin size in um (default: 10)")
     pl.add_argument("--min-local-density", type=float, default=0.02, help="Min pooled density mask threshold (default: 0.02)")

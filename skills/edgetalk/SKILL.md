@@ -10,7 +10,11 @@ Use this skill to run end-to-end spatial boundary cell–cell communication infe
 ## 1. Choose Modality and Check Inputs
 
 Confirm four inputs before running:
-1. **Input `.h5ad`**: 2D coordinates in `adata.obsm["spatial_um"]` (or pass `--spatial-key`), cluster/region labels in `adata.obs[cluster_key]`, and species (`human` or `mouse`).
+1. **Input `.h5ad` & Spatial Coordinate Unit (all cutoffs `dis_thr`, `sigma_um`, `grid_um` are in μm)**:
+   - `spatial_key=None` (default) auto-detects in order `spatial_um` (μm) → `spatial_nm` (÷1000) → `spatial_mm` (×1000) → `spatial`. Passing an explicit `spatial_key` uses that key strictly without silent fallback.
+   - `spatial_unit="auto"` (default) converts only from explicit coordinate name (`spatial_um`/`nm`/`mm`) or verifiable platform metadata in strict priority: (1) explicit `microns_per_pixel`, (2) explicitly matched physical & pixel diameter (`spot_diameter_um`/`spot_diameter_fullres` or `bin_size_um`/`bin_size_fullres`, never assuming 55 or 65 μm), (3) verified 10x Visium hexagonal `array_row`/`array_col` lattice (100 μm pitch), (4) otherwise requires explicit user `um_per_pixel` or `spatial_unit`.
+   - If `obsm["spatial"]` lacks verifiable unit metadata, supply **one** parameter: `spatial_unit="um"` (Xenium/MERFISH/Slide-seq in μm), `spatial_unit="mm"` / `"nm"`, or `um_per_pixel=<float>` (e.g. `0.5` for Stereo-seq DNB, `0.12028` for CosMx `_px`, or verified `100.0 / pitch_px` for Visium fullres pixels).
+   - Also confirm `cluster_key` in `adata.obs` and `species` (`human` or `mouse`).
 2. **Modality**:
    - `lr`: log-normalized expression in `adata.X`; bundled `CellTalkDB`; default `dis_thr=200.0`, `support_permutations=1000`, `support_seed=123`, `b2_seed=2718`.
    - `metabolite`: log-normalized expression in `adata.X` (auto-estimated via bundled `MEBOCOST` `MebocostEstimator`, or precomputed in `adata.obsm[metabolite_obsm_key]`); default `sensor_types=("Receptor", "Nuclear Receptor")`, `dis_thr=500.0`, `support_permutations=999`, `support_seed=1`, `b2_seed=20261110`.

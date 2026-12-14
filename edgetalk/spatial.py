@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+import warnings
 
 import numpy as np
 from contourpy import contour_generator
@@ -81,22 +82,591 @@ def cg_solve(operator: csr_matrix, rhs: np.ndarray, *, tol: float = 2e-6, maxite
     return np.asarray(sol, dtype=np.float64)
 
 
+@dataclass(frozen=True)
+class SpatialCoordInfo:
+    """Resolved spatial coordinate provenance and scale summary (always converted to μm)."""
+
+    spatial_key: str
+    source_unit: str  # "um", "nm", "mm", "pixel"
+    scale_to_um: float
+    detection_method: str
+    extent_um: Tuple[float, float]
+    median_nn_um: float
+    min_nn_um: float
+    detail: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "spatial_key": self.spatial_key,
+            "source_unit": self.source_unit,
+            "scale_to_um": float(self.scale_to_um),
+            "detection_method": self.detection_method,
+            "extent_um": [float(self.extent_um[0]), float(self.extent_um[1])],
+            "median_nn_um": None if not np.isfinite(self.median_nn_um) else float(self.median_nn_um),
+            "min_nn_um": None if not np.isfinite(self.min_nn_um) else float(self.min_nn_um),
+            "detail": self.detail,
+        }
+
+
+_UNIT_SCALE_TO_UM: Dict[str, float] = {"um": 1.0, "nm": 1e-3, "mm": 1e3}
+_AUTO_KEY_PRIORITY: Tuple[str, ...] = ("spatial_um", "spatial_nm", "spatial_mm", "spatial")
+_UNS_UNIT_KEYS: Tuple[str, ...] = ("edgetalk_spatial_unit", "spatial_unit", "coord_unit")
+
+
+def _normalize_unit(unit: str) -> str:
+    raw = str(unit).strip().lower()
+    aliases = {
+        "auto": "auto",
+        "um": "um",
+        "µm": "um",
+        "μm": "um",
+        "micron": "um",
+        "microns": "um",
+        "micrometer": "um",
+        "micrometers": "um",
+        "nm": "nm",
+        "nanometer": "nm",
+        "nanometers": "nm",
+        "mm": "mm",
+        "millimeter": "mm",
+        "millimeters": "mm",
+        "pixel": "pixel",
+        "pixels": "pixel",
+        "px": "pixel",
+    }
+    if raw not in aliases:
+        raise ValueError(
+            f"Unsupported spatial_unit={unit!r}. Expected one of 'auto', 'um', 'nm', 'mm', or 'pixel'."
+        )
+    return aliases[raw]
+
+
+def _infer_unit_from_key(key: str) -> Optional[str]:
+    low = str(key).strip().lower()
+    if low == "spatial_um" or low.endswith("_um"):
+        return "um"
+    if low == "spatial_nm" or low.endswith("_nm"):
+        return "nm"
+    if low == "spatial_mm" or low.endswith("_mm"):
+        return "mm"
+    return None
+
+
+def _compute_coord_stats(coords: np.ndarray) -> Dict[str, Any]:
+    xy = np.asarray(coords, dtype=float)[:, :2]
+    xmin, ymin = float(xy[:, 0].min()), float(xy[:, 1].min())
+    xmax, ymax = float(xy[:, 0].max()), float(xy[:, 1].max())
+    span_x, span_y = xmax - xmin, ymax - ymin
+    if xy.shape[0] >= 2:
+        dists, _ = cKDTree(xy).query(xy, k=2)
+        nn = dists[:, 1]
+        pos = nn[np.isfinite(nn) & (nn > 0)]
+        if pos.size:
+            med_nn = float(np.median(pos))
+            min_nn = float(np.min(pos))
+            p05_nn = float(np.percentile(pos, 5.0))
+            p95_nn = float(np.percentile(pos, 95.0))
+        else:
+            med_nn = min_nn = p05_nn = p95_nn = 0.0
+    else:
+        med_nn = min_nn = p05_nn = p95_nn = float("nan")
+    return {
+        "n_obs": int(xy.shape[0]),
+        "xmin": xmin,
+        "xmax": xmax,
+        "ymin": ymin,
+        "ymax": ymax,
+        "span_x": span_x,
+        "span_y": span_y,
+        "median_nn": med_nn,
+        "min_nn": min_nn,
+        "p05_nn": p05_nn,
+        "p95_nn": p95_nn,
+    }
+
+
+def _extract_uns_explicit_unit(adata: Any) -> Optional[Tuple[str, str]]:
+    uns = getattr(adata, "uns", None)
+    if not isinstance(uns, Mapping):
+        return None
+    for k in _UNS_UNIT_KEYS:
+        if k in uns and uns[k] is not None:
+            val = _normalize_unit(str(uns[k]))
+            if val in _UNIT_SCALE_TO_UM:
+                return val, f"adata.uns[{k!r}]={uns[k]!r}"
+    return None
+
+
+def _verify_visium_hex_lattice_pitch(
+    adata: Any,
+    raw_coords: np.ndarray,
+    spot_diameter_fullres: float,
+    coord_key: str,
+    lib_id: str,
+) -> Optional[Tuple[float, str]]:
+    """Verify standard 10x Visium hexagonal array (100 μm center-to-center pitch) via array_row/array_col.
+
+    Returns (um_per_pixel, detail) if strictly verified, or None if lattice columns are absent/unverified.
+    Raises ValueError if lattice is verified but inconsistent with spot_diameter_fullres (anti-double-scaling).
+    """
+    obs = getattr(adata, "obs", None)
+    if obs is None or "array_row" not in obs or "array_col" not in obs:
+        return None
+    try:
+        rows = np.asarray(obs["array_row"], dtype=float)
+        cols = np.asarray(obs["array_col"], dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(rows).all() and np.isfinite(cols).all()):
+        return None
+    if not (np.all(np.abs(rows - np.round(rows)) < 1e-6) and np.all(np.abs(cols - np.round(cols)) < 1e-6)):
+        return None
+    ri = np.round(rows).astype(np.int64)
+    ci = np.round(cols).astype(np.int64)
+    # 10x Visium hexagonal grid parity: (array_row + array_col) is even for valid spots.
+    if float(np.mean(((ri + ci) % 2) == 0)) < 0.99:
+        return None
+
+    lookup: Dict[Tuple[int, int], int] = {(int(r), int(c)): i for i, (r, c) in enumerate(zip(ri, ci))}
+    offsets = ((0, 2), (1, 1), (1, -1))
+    dists: List[float] = []
+    for i, (r, c) in enumerate(zip(ri, ci)):
+        p0 = raw_coords[i]
+        for dr, dc in offsets:
+            j = lookup.get((int(r + dr), int(c + dc)))
+            if j is not None:
+                d = float(np.hypot(raw_coords[j, 0] - p0[0], raw_coords[j, 1] - p0[1]))
+                if np.isfinite(d) and d > 0:
+                    dists.append(d)
+    if len(dists) < 10:
+        return None
+    arr = np.asarray(dists, dtype=float)
+    pitch_px = float(np.median(arr))
+    q25, q75 = float(np.percentile(arr, 25.0)), float(np.percentile(arr, 75.0))
+    if pitch_px <= 0 or (q75 - q25) / pitch_px >= 0.05:
+        return None
+
+    ratio = pitch_px / float(spot_diameter_fullres)
+    if not (1.35 <= ratio <= 2.35):
+        raise ValueError(
+            f"Verified 10x Visium lattice pitch ({pitch_px:.3g} in obsm[{coord_key!r}]) is inconsistent with "
+            f"adata.uns['spatial'][{lib_id!r}]['scalefactors']['spot_diameter_fullres']={spot_diameter_fullres:g} "
+            f"(ratio pitch/spot_diameter={ratio:.2f}; expected ~1.54–1.82 for unscaled fullres pixels).\n"
+            f"Your coordinates may already be converted to μm or scaled to hires pixels.\n"
+            f"To avoid double-scaling, please specify explicitly:\n"
+            f"  - If already in μm: EdgeTalk(adata, ..., spatial_unit='um')\n"
+            f"  - If in pixels:     EdgeTalk(adata, ..., um_per_pixel=<actual_um_per_pixel>)"
+        )
+    scale = 100.0 / pitch_px
+    detail = f"{lib_id}: verified 10x Visium hex lattice (100 μm / pitch={pitch_px:.3g} px, n_edges={len(dists)})"
+    return scale, detail
+
+
+def _extract_visium_scalefactor_scale(
+    adata: Any,
+    raw_coords: np.ndarray,
+    raw_stats: Mapping[str, Any],
+    coord_key: str,
+) -> Tuple[Optional[Tuple[float, str, str]], str]:
+    """Inspect adata.uns['spatial'][*]['scalefactors'] for verifiable pixel->μm conversion.
+
+    Priority (no hardcoded 55 μm or 65 μm spot-diameter fallback):
+      1. Explicit `microns_per_pixel`.
+      2. Explicit, definition-matched physical & pixel diameter pair
+         (`spot_diameter_um`/`spot_diameter_fullres`, `bin_size_um`/`bin_size_fullres`, or `bin_size_um`/`spot_diameter_fullres`).
+      3. Verified 10x Visium hexagonal array lattice geometry (`array_row`/`array_col`, 100 μm pitch).
+      4. Otherwise return None and require explicit `um_per_pixel`.
+    """
+    uns = getattr(adata, "uns", None)
+    if not isinstance(uns, Mapping) or "spatial" not in uns or not isinstance(uns["spatial"], Mapping):
+        return None, 'adata.uns["spatial"] not found (no Visium/Space Ranger scalefactors)'
+
+    spatial_uns = uns["spatial"]
+    entries: List[Tuple[str, float, str, str]] = []
+    unmatched_sdf_libs: List[str] = []
+    visium_lattice_candidates: List[Tuple[str, float]] = []
+
+    matched_diameter_pairs = (
+        ("spot_diameter_um", "spot_diameter_fullres"),
+        ("bin_size_um", "bin_size_fullres"),
+        ("bin_size_um", "spot_diameter_fullres"),
+    )
+
+    for lib_id, lib_val in spatial_uns.items():
+        if not isinstance(lib_val, Mapping):
+            continue
+        sf = lib_val.get("scalefactors")
+        if not isinstance(sf, Mapping):
+            continue
+
+        # Priority 1: Explicit microns_per_pixel
+        mpp = sf.get("microns_per_pixel")
+        if mpp is not None:
+            try:
+                mpp_f = float(mpp)
+            except (TypeError, ValueError):
+                mpp_f = float("nan")
+            if np.isfinite(mpp_f) and mpp_f > 0:
+                entries.append(
+                    (str(lib_id), mpp_f, "visium_microns_per_pixel", f"{lib_id}: microns_per_pixel={mpp_f:g}")
+                )
+                continue
+
+        # Priority 2: Explicitly recorded, definition-matched physical & pixel diameter
+        matched = False
+        for phys_k, px_k in matched_diameter_pairs:
+            if sf.get(phys_k) is not None and sf.get(px_k) is not None:
+                try:
+                    phys_f, px_f = float(sf[phys_k]), float(sf[px_k])
+                except (TypeError, ValueError):
+                    phys_f, px_f = float("nan"), float("nan")
+                if np.isfinite(phys_f) and phys_f > 0 and np.isfinite(px_f) and px_f > 0:
+                    entries.append(
+                        (
+                            str(lib_id),
+                            phys_f / px_f,
+                            "explicit_diameter_ratio",
+                            f"{lib_id}: {phys_k}={phys_f:g} μm / {px_k}={px_f:g} px",
+                        )
+                    )
+                    matched = True
+                    break
+        if matched:
+            continue
+
+        # Record standard Visium lattice candidate (only if spot_diameter_fullres exists without bin_size_um)
+        sdf = sf.get("spot_diameter_fullres")
+        if sdf is not None:
+            try:
+                sdf_f = float(sdf)
+            except (TypeError, ValueError):
+                sdf_f = float("nan")
+            if np.isfinite(sdf_f) and sdf_f > 0:
+                unmatched_sdf_libs.append(f"{lib_id} (spot_diameter_fullres={sdf_f:g})")
+                if "bin_size_um" not in sf and "tissue_hires_scalef" in sf:
+                    visium_lattice_candidates.append((str(lib_id), sdf_f))
+
+    if entries:
+        scales = [e[1] for e in entries]
+        if len(entries) > 1 and (max(scales) - min(scales)) / max(scales) > 0.01:
+            lines = [
+                "Multiple spatial libraries in adata.uns['spatial'] have different pixel scales:",
+                *[f"  - {lib_id} : {sc:.6g} μm/pixel ({det})" for lib_id, sc, _, det in entries],
+                "",
+                "A single global `um_per_pixel` cannot convert all slices simultaneously.",
+                "Please convert each slice to μm first and store the combined coordinates in `adata.obsm['spatial_um']`:",
+                f"  coords_um = np.zeros_like(adata.obsm[{coord_key!r}], dtype=float)",
+                "  scale_map = {" + ", ".join(f"{lib_id!r}: {sc:.6g}" for lib_id, sc, _, _ in entries) + "}",
+                "  for lib_id, scale in scale_map.items():",
+                "      m = adata.obs['library_id'].astype(str) == lib_id",
+                f"      coords_um[m] = adata.obsm[{coord_key!r}][m] * scale",
+                "  adata.obsm['spatial_um'] = coords_um",
+            ]
+            raise ValueError("\n".join(lines))
+
+        lib_id, scale, method, detail = entries[0]
+        med_nn = float(raw_stats["median_nn"])
+        if np.isfinite(med_nn) and med_nn > 0:
+            nn_um = med_nn * scale
+            if not (0.5 <= nn_um <= 500.0):
+                raise ValueError(
+                    f"Metadata scale ({detail}, {scale:g} μm/pixel) yields an implausible median NN distance "
+                    f"of {nn_um:.3g} μm for adata.obsm[{coord_key!r}] (raw median NN={med_nn:.3g}).\n"
+                    f"Your coordinates may already be converted to μm. Please pass `spatial_unit='um'` "
+                    f"or an explicit `um_per_pixel=<value>`."
+                )
+        return (scale, method, detail), detail
+
+    # Priority 3: Verified 10x Visium hexagonal lattice geometry (single library only, 100 μm center-to-center pitch)
+    if len(visium_lattice_candidates) == 1 and len(spatial_uns) == 1:
+        lib_id, sdf_f = visium_lattice_candidates[0]
+        lattice_res = _verify_visium_hex_lattice_pitch(adata, raw_coords, sdf_f, coord_key, lib_id)
+        if lattice_res is not None:
+            scale, detail = lattice_res
+            return (scale, "visium_hex_lattice_geometry", detail), detail
+
+    if unmatched_sdf_libs:
+        return (
+            None,
+            "adata.uns['spatial'] has spot_diameter_fullres ("
+            + ", ".join(unmatched_sdf_libs)
+            + ") without explicit physical diameter (spot_diameter_um) or verified Visium array_row/array_col hex lattice; "
+            "refusing to assume 55 vs 65 μm",
+        )
+    return None, 'adata.uns["spatial"] present but lacks microns_per_pixel or matched physical/pixel diameter metadata'
+
+
+def _format_unknown_unit_error(
+    adata: Any,
+    coord_key: str,
+    raw_stats: Mapping[str, Any],
+    metadata_note: str,
+    *,
+    pixel_requested: bool = False,
+) -> str:
+    avail_obsm = list(adata.obsm.keys())
+    span_x, span_y = float(raw_stats["span_x"]), float(raw_stats["span_y"])
+    med_nn = float(raw_stats["median_nn"])
+    p05_nn, p95_nn = float(raw_stats["p05_nn"]), float(raw_stats["p95_nn"])
+
+    header = (
+        f"spatial_unit='pixel' was specified for adata.obsm[{coord_key!r}], "
+        f"but `um_per_pixel` was not provided and no verifiable pixel scale was found in metadata."
+        if pixel_requested
+        else "EdgeTalk could not automatically determine the unit of spatial coordinates."
+    )
+
+    hint_lines: List[str] = []
+    if np.isfinite(med_nn):
+        if max(span_x, span_y) < 50.0 and med_nn < 0.2:
+            hint_lines.append(
+                "  Hint                 : Coordinate span (<50) and median NN (<0.2) are very small — "
+                "check if coordinates are in millimeters (`spatial_unit='mm'`) or normalized [0, 1] units."
+            )
+        elif med_nn > 150.0 and max(span_x, span_y) > 30000.0:
+            hint_lines.append(
+                "  Hint                 : Coordinate values are very large — "
+                "coordinates are likely raw image pixels (`um_per_pixel=...`) or nanometers (`spatial_unit='nm'`)."
+            )
+
+    lines = [
+        header,
+        "",
+        "[1] Detected input",
+        f"  Coordinate key       : adata.obsm[{coord_key!r}] ({raw_stats['n_obs']:,} cells)",
+        f"  Available obsm keys  : {avail_obsm}",
+        f"  Metadata checked     : {metadata_note}",
+        f"  Coordinate span      : X = {span_x:,.2f} ([{raw_stats['xmin']:,.2f}, {raw_stats['xmax']:,.2f}]), "
+        f"Y = {span_y:,.2f} ([{raw_stats['ymin']:,.2f}, {raw_stats['ymax']:,.2f}])",
+        f"  Nearest-neighbor (NN): median = {med_nn:.3g} (5th–95th percentile: {p05_nn:.3g} – {p95_nn:.3g})",
+        *hint_lines,
+        "",
+        "[2] How to check your platform & choose 1 parameter",
+        "  - 10x Xenium / Vizgen MERFISH / Slide-seq (exported in μm):",
+        "      Native cell centroids are typically already in μm (single-cell median NN ~5–20 μm).",
+        '      -> Pass: spatial_unit="um"',
+        "  - 10x Visium / Visium HD (Space Ranger):",
+        "      Raw tissue_positions are in full-resolution image pixels.",
+        "      Check Space Ranger `spatial/scalefactors_json.json`:",
+        "        * If `microns_per_pixel` is present -> pass: um_per_pixel=<microns_per_pixel>",
+        "        * Otherwise verify physical spot/pitch size from your array spec (e.g., 100 μm Visium hex pitch / pitch_px,",
+        "          or <verified_spot_diameter_um> / spot_diameter_fullres) -> pass: um_per_pixel=<value>",
+        "      (Or preserve `array_row`/`array_col` and `adata.uns['spatial']` from `scanpy.read_visium(...)` for verified auto-conversion.)",
+        "  - BGI Stereo-seq (SAW / Stereopy):",
+        "      Raw DNB / cellbin pitch is 0.5 μm/DNB -> pass: um_per_pixel=0.5",
+        "      For binN index coordinates, use um_per_pixel = 0.5 * N (e.g., bin50 -> 25.0).",
+        "  - NanoString CosMx SMI:",
+        "      `_px` columns are pixels (~0.12028 μm/px; verify in RunSummary/FOV config) -> um_per_pixel=0.12028",
+        '      `_mm` columns are millimeters -> spatial_unit="mm".',
+        "  - Millimeter / nanometer coordinates:",
+        '      -> pass: spatial_unit="mm" (×1000) or spatial_unit="nm" (÷1000).',
+        "",
+        "[3] Fix in one line (Python / CLI)",
+        "  # Option A — if already in micrometers:",
+        '  EdgeTalk(adata, cluster_key="cell_type", spatial_unit="um")',
+        "  # CLI: edgetalk run ... --spatial-unit um",
+        "",
+        "  # Option B — if in pixels / grid units (replace 0.5 with your actual μm-per-pixel):",
+        '  EdgeTalk(adata, cluster_key="cell_type", um_per_pixel=0.5)',
+        "  # CLI: edgetalk run ... --um-per-pixel 0.5",
+        "",
+        '  # Option C (Recommended if running multiple plots/analyses) — save once to obsm["spatial_um"]:',
+        f'  adata.obsm["spatial_um"] = adata.obsm[{coord_key!r}] * 0.5  # or * 1.0 if already in μm',
+    ]
+    return "\n".join(lines)
+
+
 def resolve_spatial_coordinates(
     adata: Any,
-    spatial_key: str = "spatial_um",
-) -> Tuple[np.ndarray, str]:
-    """Return 2D finite spatial coordinates from adata.obsm."""
-    candidates = [spatial_key, "spatial_um", "spatial"]
-    for key in candidates:
-        if key in adata.obsm:
-            coords = np.asarray(adata.obsm[key], dtype=float)
-            if coords.ndim != 2 or coords.shape[0] != adata.n_obs or coords.shape[1] < 2:
-                raise ValueError(f"obsm[{key!r}] must have shape (n_obs, >=2).")
-            coords = coords[:, :2]
-            if not np.isfinite(coords).all():
-                raise ValueError(f"obsm[{key!r}] contains non-finite values.")
-            return coords, key
-    raise KeyError(f"Spatial coordinates not found in adata.obsm (tried {candidates}).")
+    spatial_key: Optional[str] = None,
+    *,
+    spatial_unit: str = "auto",
+    um_per_pixel: Optional[float] = None,
+    return_info: bool = False,
+) -> Tuple[np.ndarray, str] | Tuple[np.ndarray, str, SpatialCoordInfo]:
+    """Return 2D finite spatial coordinates converted to micrometers (μm).
+
+    Three-tier resolution (never mutates `adata.obsm`):
+    1. Coordinate name: `spatial_um`, `spatial_nm` (÷1000), `spatial_mm` (×1000).
+       When `spatial_key=None`, searches `spatial_um -> spatial_nm -> spatial_mm -> spatial`.
+       When `spatial_key` is explicitly provided, uses that key strictly with no silent fallback.
+    2. Reliable AnnData metadata: explicit unit in `adata.uns` or verifiable Visium/Visium HD
+       `adata.uns["spatial"][*]["scalefactors"]` (with multi-library & anti-double-scaling checks).
+    3. Explicit user parameter: `spatial_unit="um"|"nm"|"mm"|"pixel"` or `um_per_pixel=<float>`.
+    """
+    unit_arg = _normalize_unit(spatial_unit)
+    if um_per_pixel is not None:
+        try:
+            upp = float(um_per_pixel)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"um_per_pixel must be a positive finite number, got {um_per_pixel!r}.") from exc
+        if not np.isfinite(upp) or upp <= 0.0:
+            raise ValueError(f"um_per_pixel must be a positive finite number, got {um_per_pixel!r}.")
+    else:
+        upp = None
+
+    avail_keys = list(adata.obsm.keys())
+    if spatial_key is not None:
+        if spatial_key not in adata.obsm:
+            raise KeyError(
+                f"Specified spatial_key={spatial_key!r} not found in adata.obsm.\n"
+                f"Available keys in adata.obsm: {avail_keys}.\n"
+                f"Check the key name or omit `spatial_key` (default None) to auto-detect."
+            )
+        resolved_key = str(spatial_key)
+    else:
+        resolved_key = ""
+        for cand in _AUTO_KEY_PRIORITY:
+            if cand in adata.obsm:
+                resolved_key = cand
+                break
+        if not resolved_key:
+            raise KeyError(
+                f"No standard spatial coordinates found in adata.obsm (checked {list(_AUTO_KEY_PRIORITY)}).\n"
+                f"Available keys in adata.obsm: {avail_keys}.\n"
+                f'Pass `spatial_key="<your_key>"` together with `spatial_unit="um"` or `um_per_pixel=<float>`.'
+            )
+
+    raw_coords = np.asarray(adata.obsm[resolved_key], dtype=float)
+    if raw_coords.ndim != 2 or raw_coords.shape[0] != adata.n_obs or raw_coords.shape[1] < 2:
+        raise ValueError(f"obsm[{resolved_key!r}] must have shape ({adata.n_obs}, >=2), got {raw_coords.shape}.")
+    raw_coords = raw_coords[:, :2]
+    if not np.isfinite(raw_coords).all():
+        raise ValueError(f"obsm[{resolved_key!r}] contains non-finite (NaN/Inf) coordinate values.")
+
+    key_unit = _infer_unit_from_key(resolved_key)
+    raw_stats = _compute_coord_stats(raw_coords)
+    uns_unit = _extract_uns_explicit_unit(adata)
+
+    if upp is not None:
+        if unit_arg in _UNIT_SCALE_TO_UM:
+            raise ValueError(
+                f"Conflicting arguments: spatial_unit={unit_arg!r} cannot be combined with um_per_pixel={upp:g}.\n"
+                f"If coordinates are in {unit_arg}, omit `um_per_pixel`; "
+                f"if coordinates are in pixels, set `spatial_unit='pixel'` or leave `spatial_unit='auto'`."
+            )
+        if unit_arg == "auto" and key_unit in _UNIT_SCALE_TO_UM:
+            raise ValueError(
+                f"Coordinate key {resolved_key!r} already specifies unit {key_unit!r}, "
+                f"which conflicts with um_per_pixel={upp:g}.\n"
+                f"Omit `um_per_pixel` to use {resolved_key!r} directly, or pass `spatial_unit='pixel'` to override."
+            )
+        source_unit, scale, method, detail = "pixel", upp, "explicit_um_per_pixel", f"{upp:g} μm/pixel"
+    elif unit_arg in _UNIT_SCALE_TO_UM:
+        if key_unit is not None and key_unit != unit_arg:
+            warnings.warn(
+                f"Explicit spatial_unit={unit_arg!r} overrides unit inferred from key name {resolved_key!r} ({key_unit!r}).",
+                UserWarning,
+                stacklevel=2,
+            )
+        source_unit = unit_arg
+        scale = _UNIT_SCALE_TO_UM[unit_arg]
+        method = "explicit_unit"
+        detail = f"spatial_unit={unit_arg!r}"
+    elif unit_arg == "pixel":
+        visium_res, meta_note = _extract_visium_scalefactor_scale(adata, raw_coords, raw_stats, resolved_key)
+        if visium_res is not None:
+            scale, method, detail = visium_res
+            source_unit = "pixel"
+        else:
+            raise ValueError(
+                _format_unknown_unit_error(adata, resolved_key, raw_stats, meta_note, pixel_requested=True)
+            )
+    else:
+        # unit_arg == "auto" and um_per_pixel is None
+        if key_unit in _UNIT_SCALE_TO_UM:
+            if uns_unit is not None and uns_unit[0] != key_unit:
+                raise ValueError(
+                    f"Conflicting spatial unit metadata: coordinate key {resolved_key!r} implies {key_unit!r}, "
+                    f"but {uns_unit[1]} implies {uns_unit[0]!r}.\n"
+                    f"Please resolve the ambiguity by passing `spatial_unit={key_unit!r}` or `spatial_unit={uns_unit[0]!r}`."
+                )
+            source_unit = key_unit
+            scale = _UNIT_SCALE_TO_UM[key_unit]
+            method = "coordinate_name"
+            detail = f"obsm[{resolved_key!r}]"
+        elif uns_unit is not None:
+            source_unit = uns_unit[0]
+            scale = _UNIT_SCALE_TO_UM[source_unit]
+            method = "anndata_uns_unit"
+            detail = uns_unit[1]
+        else:
+            visium_res, meta_note = _extract_visium_scalefactor_scale(adata, raw_coords, raw_stats, resolved_key)
+            if visium_res is not None:
+                scale, method, detail = visium_res
+                source_unit = "pixel"
+            else:
+                raise ValueError(_format_unknown_unit_error(adata, resolved_key, raw_stats, meta_note))
+
+    coords_um = raw_coords if scale == 1.0 else (raw_coords * scale)
+    info = SpatialCoordInfo(
+        spatial_key=resolved_key,
+        source_unit=source_unit,
+        scale_to_um=float(scale),
+        detection_method=method,
+        extent_um=(float(raw_stats["span_x"]) * scale, float(raw_stats["span_y"]) * scale),
+        median_nn_um=float(raw_stats["median_nn"]) * scale if np.isfinite(raw_stats["median_nn"]) else float("nan"),
+        min_nn_um=float(raw_stats["min_nn"]) * scale if np.isfinite(raw_stats["min_nn"]) else float("nan"),
+        detail=detail,
+    )
+    if return_info:
+        return coords_um, resolved_key, info
+    return coords_um, resolved_key
+
+
+def validate_spatial_scale(info: SpatialCoordInfo, dis_thr: Optional[float]) -> None:
+    """Post-conversion spatial scale QC against the OT distance cutoff (in μm)."""
+    if dis_thr is None:
+        return
+    thr = float(dis_thr)
+    if np.isfinite(info.min_nn_um) and info.min_nn_um > 0 and thr < info.min_nn_um:
+        raise ValueError(
+            f"Spatial scale check failed: OT distance cutoff dis_thr={thr:g} μm is smaller than the minimum "
+            f"nearest-neighbor distance ({info.min_nn_um:.3g} μm; median NN={info.median_nn_um:.3g} μm) "
+            f"after converting obsm[{info.spatial_key!r}] ({info.source_unit}, scale={info.scale_to_um:g}).\n"
+            f"No cross-cell edges can exist within {thr:g} μm.\n"
+            f"Please check whether raw coordinates are in pixels (`um_per_pixel=...`) or nanometers (`spatial_unit='nm'`), "
+            f"or increase `dis_thr` for low-density spot arrays."
+        )
+    if np.isfinite(info.median_nn_um) and info.median_nn_um > 0 and thr < info.median_nn_um:
+        warnings.warn(
+            f"OT distance cutoff dis_thr={thr:g} μm is smaller than median nearest-neighbor distance "
+            f"({info.median_nn_um:.3g} μm); most cells will have no reachable neighbors. "
+            f"Verify coordinate unit ({info.source_unit}, scale={info.scale_to_um:g}) or increase `dis_thr`.",
+            UserWarning,
+            stacklevel=2,
+        )
+    max_ext = max(info.extent_um)
+    if max_ext > 0 and thr > 5.0 * max_ext:
+        warnings.warn(
+            f"Converted tissue extent ({info.extent_um[0]:.2f} × {info.extent_um[1]:.2f} μm) is much smaller "
+            f"than dis_thr={thr:g} μm. Check whether raw coordinates are actually in millimeters (`spatial_unit='mm'`).",
+            UserWarning,
+            stacklevel=2,
+        )
+
+
+def format_spatial_summary(info: SpatialCoordInfo, dis_thr: Optional[float] = None) -> str:
+    """Format concise human-readable spatial coordinate summary for EdgeTalk initialization."""
+    cutoff_txt = "unbounded (None)" if dis_thr is None else f"{float(dis_thr):g} μm"
+    if info.spatial_key == "spatial_um" and info.scale_to_um == 1.0:
+        return f"[EdgeTalk] Using spatial_um (μm), OT cutoff = {cutoff_txt}"
+    if info.source_unit == "pixel":
+        unit_txt = f"pixel → μm ({info.scale_to_um:g} μm/pixel)"
+    elif info.scale_to_um == 1.0:
+        unit_txt = "μm (1.0×)"
+    else:
+        unit_txt = f"{info.source_unit} → μm ({info.scale_to_um:g}×)"
+    med_txt = f"{info.median_nn_um:.2f} μm" if np.isfinite(info.median_nn_um) else "NA"
+    return "\n".join([
+        "[EdgeTalk] Spatial coordinates",
+        f"  Source       {info.spatial_key}",
+        f"  Unit         {unit_txt}",
+        f"  Detection    {info.detection_method} ({info.detail})",
+        f"  Extent       {info.extent_um[0]:.1f} × {info.extent_um[1]:.1f} μm",
+        f"  Median NN    {med_txt}",
+        f"  OT cutoff    {cutoff_txt}",
+    ])
 
 
 def build_spatial_graph(
@@ -507,9 +1077,12 @@ def point_to_interface_distance(
 
 __all__ = [
     "SpatialGraph",
+    "SpatialCoordInfo",
     "ProductGraphGeometry",
     "InterfaceGeometry",
     "resolve_spatial_coordinates",
+    "validate_spatial_scale",
+    "format_spatial_summary",
     "build_spatial_graph",
     "compute_spatial_cost",
     "prepare_b2_geometry",

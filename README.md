@@ -48,13 +48,15 @@ All three reference databases (`CellTalkDB`, `MEBOCOST`, `miRTalkDB`) are bundle
 import anndata as ad
 import edgetalk as et
 
-adata = ad.read_h5ad("tissue.h5ad")  # coordinates in obsm["spatial_um"], log-normalized expression in X
+adata = ad.read_h5ad("tissue.h5ad")  # log-normalized expression in X; spatial coords auto-converted to μm
 model = et.EdgeTalk(
     adata,
     cluster_key="annotation",
     modality="lr",
     species="human",
-    spatial_key="spatial_um",
+    # spatial_key=None (auto: spatial_um -> spatial_nm -> spatial_mm -> spatial)
+    # spatial_unit="auto" (or "um", "nm", "mm", "pixel")
+    # um_per_pixel=None (e.g., 0.5 for raw Stereo-seq DNB, 0.12028 for CosMx px)
 )
 result = model.run(directions=[("Fibroblast", "Epithelial")], output_dir="results/lr_run")
 print(result.significant.head())

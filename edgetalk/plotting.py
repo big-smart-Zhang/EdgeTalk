@@ -171,13 +171,17 @@ def _build_pooled_context(
     cells: np.ndarray,
     values: np.ndarray,
     *,
-    spatial_key: str = "spatial_um",
+    spatial_key: Optional[str] = None,
+    spatial_unit: str = "auto",
+    um_per_pixel: Optional[float] = None,
     sigma_um: float = 20.0,
     grid_um: float = 10.0,
     min_local_density: float = 0.02,
     mask_mode: str = "pooled_density",
 ) -> SimpleNamespace:
-    xy, resolved_key = resolve_spatial_coordinates(adata, spatial_key)
+    xy, resolved_key = resolve_spatial_coordinates(
+        adata, spatial_key, spatial_unit=spatial_unit, um_per_pixel=um_per_pixel
+    )
     step = float(grid_um)
     low = np.floor(xy.min(axis=0) / step) * step - 2.0 * step
     high = np.ceil(xy.max(axis=0) / step) * step + 2.0 * step
@@ -727,7 +731,9 @@ def plot_lr_hotspot(
     transport_sender_ids: Optional[Sequence[str]] = None,
     transport_receiver_ids: Optional[Sequence[str]] = None,
     cluster_key: str = "annotation",
-    spatial_key: str = "spatial_um",
+    spatial_key: Optional[str] = None,
+    spatial_unit: str = "auto",
+    um_per_pixel: Optional[float] = None,
     sigma_um: float = 20.0,
     grid_um: float = 10.0,
     min_local_density: float = 0.02,
@@ -800,7 +806,8 @@ def plot_lr_hotspot(
     rm = np.asarray(mat.sum(axis=0)).ravel()
     ctx = _build_pooled_context(
         adata, np.r_[si, ri], np.r_[sm, rm],
-        spatial_key=spatial_key, sigma_um=sigma_um, grid_um=grid_um,
+        spatial_key=spatial_key, spatial_unit=spatial_unit, um_per_pixel=um_per_pixel,
+        sigma_um=sigma_um, grid_um=grid_um,
         min_local_density=min_local_density, mask_mode=mask_mode,
     )
     ctx.source_ids, ctx.target_ids = si, ri
@@ -844,7 +851,9 @@ def plot_module_hotspot(
     *,
     clusters: Any = None,
     cluster_key: str = "annotation",
-    spatial_key: str = "spatial_um",
+    spatial_key: Optional[str] = None,
+    spatial_unit: str = "auto",
+    um_per_pixel: Optional[float] = None,
     sigma_um: float = 20.0,
     grid_um: float = 10.0,
     min_local_density: float = 0.02,
@@ -869,6 +878,7 @@ def plot_module_hotspot(
     idx, sel_vals = idx[ok], sel_vals[ok]
     ctx = _build_pooled_context(
         adata, idx, sel_vals, spatial_key=spatial_key,
+        spatial_unit=spatial_unit, um_per_pixel=um_per_pixel,
         sigma_um=sigma_um, grid_um=grid_um, min_local_density=min_local_density, mask_mode=mask_mode,
     )
     return _render_smoothed_field(
@@ -885,7 +895,9 @@ def plot_gene_hotspot(
     *,
     clusters: Any = None,
     cluster_key: str = "annotation",
-    spatial_key: str = "spatial_um",
+    spatial_key: Optional[str] = None,
+    spatial_unit: str = "auto",
+    um_per_pixel: Optional[float] = None,
     layer: Optional[str] = None,
     sigma_um: float = 20.0,
     grid_um: float = 10.0,
@@ -904,6 +916,7 @@ def plot_gene_hotspot(
     vals = _feature_vector(adata, gene, layer=layer)[idx]
     ctx = _build_pooled_context(
         adata, idx, vals, spatial_key=spatial_key,
+        spatial_unit=spatial_unit, um_per_pixel=um_per_pixel,
         sigma_um=sigma_um, grid_um=grid_um, min_local_density=min_local_density, mask_mode=mask_mode,
     )
     color_limits = None
@@ -945,7 +958,9 @@ def plot_cluster_interface(
     *,
     cluster_key: str,
     color_key: Optional[str] = None,
-    spatial_key: str = "spatial_um",
+    spatial_key: Optional[str] = None,
+    spatial_unit: str = "auto",
+    um_per_pixel: Optional[float] = None,
     palette: Optional[Mapping[str, str]] = None,
     show_all_cells: bool = False,
     sigma_um: float = 20.0,
@@ -1004,7 +1019,8 @@ def plot_cluster_interface(
 
     ctx = _build_pooled_context(
         adata, cells, np.zeros(len(cells)),
-        spatial_key=spatial_key, sigma_um=sigma_um, grid_um=grid_um,
+        spatial_key=spatial_key, spatial_unit=spatial_unit, um_per_pixel=um_per_pixel,
+        sigma_um=sigma_um, grid_um=grid_um,
         min_local_density=min_local_density, mask_mode=mask_mode,
     )
     if sender is not None and receiver is not None:
@@ -1098,7 +1114,9 @@ def plot_cell_feature_spatial(
     *,
     cluster_key: Optional[str] = None,
     clusters: Any = None,
-    spatial_key: str = "spatial_um",
+    spatial_key: Optional[str] = None,
+    spatial_unit: str = "auto",
+    um_per_pixel: Optional[float] = None,
     layer: Optional[str] = None,
     interface: Optional[InterfaceGeometry] = None,
     interface_pair: Optional[Tuple[str, str]] = None,
@@ -1126,7 +1144,9 @@ def plot_cell_feature_spatial(
     save_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Plot unsmoothed raw per-cell expression/feature scatter with optional interface & B2 contours."""
-    xy, resolved_key = resolve_spatial_coordinates(adata, spatial_key)
+    xy, resolved_key = resolve_spatial_coordinates(
+        adata, spatial_key, spatial_unit=spatial_unit, um_per_pixel=um_per_pixel
+    )
     if isinstance(feature, str):
         label = feature
         if feature in adata.obs:
@@ -1150,7 +1170,10 @@ def plot_cell_feature_spatial(
     else:
         fig = ax.figure
 
-    ctx = _build_pooled_context(adata, np.flatnonzero(focal_mask), np.zeros(int(focal_mask.sum())), spatial_key=resolved_key)
+    ctx = _build_pooled_context(
+        adata, np.flatnonzero(focal_mask), np.zeros(int(focal_mask.sum())),
+        spatial_key=resolved_key, spatial_unit=spatial_unit, um_per_pixel=um_per_pixel,
+    )
     if interface_pair is not None and cluster_key is not None:
         _attach_pair(ctx, adata, interface_pair[0], interface_pair[1], cluster_key)
     _setup_spatial_axes(ax, ctx, invert_y=invert_y)

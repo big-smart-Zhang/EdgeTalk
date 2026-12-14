@@ -23,11 +23,14 @@ from .modalities import (
 )
 from .ot import compute_btes, solve_joint_ot
 from .spatial import (
+    SpatialCoordInfo,
     SpatialGraph,
     build_spatial_graph,
     compute_spatial_cost,
+    format_spatial_summary,
     prepare_b2_geometry,
     resolve_spatial_coordinates,
+    validate_spatial_scale,
 )
 from .stats import direct_edge_support_test, evaluate_gate, test_b2
 
@@ -275,7 +278,9 @@ class EdgeTalk:
         cluster_key: str,
         modality: str = "lr",
         species: str = "human",
-        spatial_key: str = "spatial_um",
+        spatial_key: Optional[str] = None,
+        spatial_unit: str = "auto",
+        um_per_pixel: Optional[float] = None,
         dis_thr: Optional[float] | object = "auto",
         k_for_graph: int = 10,
         graph_max_edge_length: Optional[float] = None,
@@ -325,10 +330,20 @@ class EdgeTalk:
         self.modality = mod
         self.cluster_key = str(cluster_key)
         self.species = str(species)
-        self.coords, self.spatial_key = resolve_spatial_coordinates(adata, spatial_key)
+        self.spatial_unit = str(spatial_unit)
+        self.um_per_pixel = None if um_per_pixel is None else float(um_per_pixel)
+        self.coords, self.spatial_key, self.coord_info = resolve_spatial_coordinates(
+            adata,
+            spatial_key,
+            spatial_unit=spatial_unit,
+            um_per_pixel=um_per_pixel,
+            return_info=True,
+        )
         self.labels = adata.obs[self.cluster_key].astype(str).to_numpy()
 
         self.dis_thr = defaults["dis_thr"] if dis_thr == "auto" else (None if dis_thr is None else float(dis_thr))
+        validate_spatial_scale(self.coord_info, self.dis_thr)
+        print(format_spatial_summary(self.coord_info, self.dis_thr))
         edge_scale = (
             defaults["graph_max_edge_length_scale"]
             if graph_max_edge_length_scale == "auto"
@@ -629,6 +644,9 @@ class EdgeTalk:
             spatial_key=self.spatial_key,
             parameters={
                 "species": self.species,
+                "spatial_unit": self.spatial_unit,
+                "um_per_pixel": self.um_per_pixel,
+                "spatial_coordinates": self.coord_info.to_dict(),
                 "dis_thr": self.dis_thr,
                 "eps_p": self.eps_p,
                 "penalty_coef": self.penalty_coef,

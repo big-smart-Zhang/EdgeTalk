@@ -194,7 +194,9 @@ def compute_distance_expression_profile(
     target_cluster: str,
     reference_cluster: Optional[str] = None,
     interface: Optional[InterfaceGeometry | Mapping[str, InterfaceGeometry]] = None,
-    spatial_key: str = "spatial_um",
+    spatial_key: Optional[str] = None,
+    spatial_unit: str = "auto",
+    um_per_pixel: Optional[float] = None,
     bins: Sequence[float] = (0.0, 25.0, 50.0, 100.0, 200.0, np.inf),
     bin_labels: Optional[Sequence[str]] = None,
     layer: Optional[str] = None,
@@ -229,7 +231,9 @@ def compute_distance_expression_profile(
 
     rows: List[Dict[str, Any]] = []
     for sample_name, adata in sample_map.items():
-        coords, _ = resolve_spatial_coordinates(adata, spatial_key)
+        coords, _ = resolve_spatial_coordinates(
+            adata, spatial_key, spatial_unit=spatial_unit, um_per_pixel=um_per_pixel
+        )
         clu = adata.obs[cluster_key].astype(str).to_numpy()
         tgt_mask = clu == str(target_cluster)
         if not np.any(tgt_mask):

@@ -51,6 +51,7 @@ from .plotting import (
 from .spatial import (
     InterfaceGeometry,
     ProductGraphGeometry,
+    SpatialCoordInfo,
     SpatialGraph,
     build_spatial_graph,
     compute_pooled_field,
@@ -94,6 +95,7 @@ __all__ = [
     "prepare_mirna_modality",
     # Spatial & interface
     "SpatialGraph",
+    "SpatialCoordInfo",
     "ProductGraphGeometry",
     "InterfaceGeometry",
     "resolve_spatial_coordinates",

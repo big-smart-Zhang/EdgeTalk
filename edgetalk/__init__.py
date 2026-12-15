@@ -28,6 +28,7 @@ from .modalities import (
     prepare_lr_modality,
     prepare_metabolite_modality,
     prepare_mirna_modality,
+    resolve_gene_names,
 )
 from .ot import compute_btes, solve_joint_ot
 from .pipeline import DirectionResult, EdgeTalk, RunResult
@@ -93,6 +94,7 @@ __all__ = [
     "prepare_lr_modality",
     "prepare_metabolite_modality",
     "prepare_mirna_modality",
+    "resolve_gene_names",
     # Spatial & interface
     "SpatialGraph",
     "SpatialCoordInfo",

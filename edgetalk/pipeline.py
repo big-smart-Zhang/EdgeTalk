@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -302,6 +303,7 @@ class EdgeTalk:
         b2_seed: Optional[int] = None,
         b2_distance_bins: int = 20,
         n_jobs: int = 1,
+        verbose: bool = True,
         # Modality-specific preparation options
         min_cells: int = 10,
         min_mean_expression: float = 0.0,
@@ -342,8 +344,9 @@ class EdgeTalk:
         self.labels = adata.obs[self.cluster_key].astype(str).to_numpy()
 
         self.dis_thr = defaults["dis_thr"] if dis_thr == "auto" else (None if dis_thr is None else float(dis_thr))
+        self.verbose = bool(verbose)
         validate_spatial_scale(self.coord_info, self.dis_thr)
-        print(format_spatial_summary(self.coord_info, self.dis_thr))
+        self._log(format_spatial_summary(self.coord_info, self.dis_thr))
         edge_scale = (
             defaults["graph_max_edge_length_scale"]
             if graph_max_edge_length_scale == "auto"
@@ -369,6 +372,7 @@ class EdgeTalk:
         self.n_jobs = int(n_jobs)
 
         # Build shared global spatial graph & direct-edge support plan.
+        t0 = time.perf_counter()
         self.graph: SpatialGraph = build_spatial_graph(
             self.coords,
             k=int(k_for_graph),
@@ -376,8 +380,14 @@ class EdgeTalk:
             max_edge_length_scale=edge_scale,
             max_edge_length_percentile=float(graph_max_edge_length_percentile),
         )
+        max_e = "unpruned" if self.graph.max_edge_length is None else f"max_edge={self.graph.max_edge_length:.2f} μm"
+        self._log(
+            f"[EdgeTalk] [Init 1/2] Spatial graph ready: {adata.n_obs:,} cells, "
+            f"{self.graph.edge_source.size:,} edges (k={self.graph.k}, {max_e}) [{time.perf_counter() - t0:.1f}s]"
+        )
 
         # Prepare unified full-slice modality matrices & interaction mask.
+        t1 = time.perf_counter()
         if mod == "lr":
             self.prepared: PreparedModality = prepare_lr_modality(
                 adata,
@@ -385,6 +395,7 @@ class EdgeTalk:
                 database=database,
                 min_cells=min_cells,
                 min_mean_expression=min_mean_expression,
+                verbose=self.verbose,
             )
         elif mod == "metabolite":
             self.prepared = prepare_metabolite_modality(
@@ -394,6 +405,7 @@ class EdgeTalk:
                 metabolite_data=metabolite_data,
                 metabolite_obsm_key=metabolite_obsm_key,
                 database=database,
+                verbose=self.verbose,
             )
         else:
             self.prepared = prepare_mirna_modality(
@@ -408,13 +420,30 @@ class EdgeTalk:
                 target_reference_scope=mirna_reference_scope,
                 min_target_detection=mirna_min_target_detection,
                 database=database,
+                verbose=self.verbose,
             )
+        self._log(
+            f"[EdgeTalk] [Init 2/2] Modality {mod!r} ready ({self.species}): "
+            f"{len(self.prepared.pairs):,} candidate pairs "
+            f"({len(self.prepared.sender_features):,} senders × {len(self.prepared.receiver_features):,} receivers) "
+            f"[{time.perf_counter() - t1:.1f}s]"
+        )
+
+    def _log(self, message: str) -> None:
+        if self.verbose:
+            print(message, flush=True)
 
     def _default_directions(self) -> List[Tuple[str, str]]:
         clusters = sorted(set(self.labels.tolist()))
         return [(s, r) for s in clusters for r in clusters if s != r]
 
-    def run_direction(self, sender_cluster: str, receiver_cluster: str) -> DirectionResult:
+    def run_direction(
+        self,
+        sender_cluster: str,
+        receiver_cluster: str,
+        *,
+        _dir_label: Optional[str] = None,
+    ) -> DirectionResult:
         """Run the full unified pipeline for one directed (sender -> receiver) cluster pair."""
         s_clu, r_clu = str(sender_cluster), str(receiver_cluster)
         s_idx = np.flatnonzero(self.labels == s_clu).astype(np.int64)
@@ -422,6 +451,10 @@ class EdgeTalk:
         if s_idx.size == 0 or r_idx.size == 0:
             raise ValueError(f"Empty cluster in direction {s_clu!r} -> {r_clu!r}.")
 
+        prefix = f"Direction {_dir_label}: " if _dir_label else "Direction: "
+        self._log(f"[EdgeTalk] {prefix}{s_clu} ({s_idx.size:,}) → {r_clu} ({r_idx.size:,})")
+
+        t_ot = time.perf_counter()
         M_sp = compute_spatial_cost(
             self.graph,
             s_idx,
@@ -476,6 +509,7 @@ class EdgeTalk:
                 btes_pos_transport[(sf, rf)] = mat.tocsr()
 
         if not rows:
+            self._log(f"  [1/4] OT & BTES done: 0 active pairs [{time.perf_counter() - t_ot:.1f}s]")
             return DirectionResult(
                 sender_cluster=s_clu,
                 receiver_cluster=r_clu,
@@ -490,6 +524,11 @@ class EdgeTalk:
 
         # Support test (BH + raw) on BTES > 0 pairs (grouped by regulation for miRNA).
         pos_mask = np.isfinite(df["BTES"]) & (df["BTES"] > 0.0)
+        n_pos = int(np.count_nonzero(pos_mask))
+        self._log(
+            f"  [1/4] OT & BTES ({len(df):,} pairs) ... {n_pos:,} BTES>0 [{time.perf_counter() - t_ot:.1f}s]"
+        )
+        t_sup = time.perf_counter()
         support_frames: List[pd.DataFrame] = []
         if np.any(pos_mask):
             pos_df = df.loc[pos_mask]
@@ -572,6 +611,12 @@ class EdgeTalk:
         df["passed_support"] = passed_sup
         df["passed_neff"] = passed_neff
         df["passed_gate"] = passed_gate
+        n_sup = int(np.count_nonzero(passed_sup))
+        n_gate = int(np.count_nonzero(passed_gate))
+        self._log(
+            f"  [2/4] Support ({self.support_adjustment}, {self.support_permutations} perms) & [3/4] dual-end OT-Neff "
+            f"... {n_sup:,} support-pass, {n_gate:,} passed gate [{time.perf_counter() - t_sup:.1f}s]"
+        )
 
         # Shared B2 local hotspot test for all gate-passing pairs.
         local_p = np.full(len(df), np.nan, dtype=float)
@@ -581,7 +626,8 @@ class EdgeTalk:
         local_status = np.array(["not_tested"] * len(df), dtype=object)
         b2_results: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
-        if self.run_b2 and np.any(passed_gate):
+        if self.run_b2 and n_gate > 0:
+            t_b2 = time.perf_counter()
             b2_geom = prepare_b2_geometry(
                 self.coords,
                 self.graph,
@@ -590,7 +636,13 @@ class EdgeTalk:
                 dis_thr=self.dis_thr,
                 n_distance_bins=self.b2_distance_bins,
             )
-            for idx in np.flatnonzero(passed_gate):
+            gate_indices = np.flatnonzero(passed_gate)
+            milestones = (
+                {max(1, int(round(n_gate * f))) for f in (0.25, 0.5, 0.75)}
+                if n_gate >= 12
+                else set()
+            )
+            for done_i, idx in enumerate(gate_indices, start=1):
                 sf = str(df.at[idx, "sender_feature"])
                 rf = str(df.at[idx, "receiver_feature"])
                 mat = btes_pos_transport[(sf, rf)]
@@ -608,6 +660,18 @@ class EdgeTalk:
                 local_ncomp[idx] = int(b2["n_components"])
                 local_status[idx] = "tested"
                 b2_results[(sf, rf)] = b2
+                if done_i in milestones and done_i < n_gate:
+                    self._log(f"  [4/4] B2 scan progress: {done_i}/{n_gate} pairs [{time.perf_counter() - t_b2:.1f}s]")
+            n_loc = int(np.count_nonzero(local_sig))
+            n_comp = int(local_ncomp.sum())
+            self._log(
+                f"  [4/4] B2 local scan ({n_gate:,} pairs, {self.b2_n_null} nulls) "
+                f"... {n_loc:,} local-significant ({n_comp:,} components) [{time.perf_counter() - t_b2:.1f}s]"
+            )
+        elif not self.run_b2:
+            self._log("  [4/4] B2 local scan skipped (run_b2=False)")
+        else:
+            self._log("  [4/4] B2 local scan skipped (0 pairs passed gate)")
 
         df["local_pvalue"] = local_p
         df["observed_max_statistic"] = local_stat
@@ -633,10 +697,12 @@ class EdgeTalk:
         output_dir: Optional[str | Path] = None,
     ) -> RunResult:
         """Run unified EdgeTalk across one or more (sender_cluster, receiver_cluster) directions."""
+        t_all = time.perf_counter()
         dir_list = list(directions) if directions is not None else self._default_directions()
+        n_dirs = len(dir_list)
         results: Dict[Tuple[str, str], DirectionResult] = {}
-        for s_clu, r_clu in dir_list:
-            results[(str(s_clu), str(r_clu))] = self.run_direction(s_clu, r_clu)
+        for di, (s_clu, r_clu) in enumerate(dir_list, start=1):
+            results[(str(s_clu), str(r_clu))] = self.run_direction(s_clu, r_clu, _dir_label=f"{di}/{n_dirs}")
 
         run_res = RunResult(
             modality=self.modality,
@@ -647,6 +713,7 @@ class EdgeTalk:
                 "spatial_unit": self.spatial_unit,
                 "um_per_pixel": self.um_per_pixel,
                 "spatial_coordinates": self.coord_info.to_dict(),
+                "gene_source": self.prepared.metadata.get("gene_source", "var_names"),
                 "dis_thr": self.dis_thr,
                 "eps_p": self.eps_p,
                 "penalty_coef": self.penalty_coef,
@@ -669,7 +736,13 @@ class EdgeTalk:
             directions=results,
         )
         if output_dir is not None:
-            run_res.save(output_dir)
+            saved = run_res.save(output_dir)
+            self._log(f"[EdgeTalk] Saved results to {saved}")
+        self._log(
+            f"[EdgeTalk] Finished {n_dirs} direction(s): {len(run_res.summary):,} pairs tested, "
+            f"{len(run_res.significant):,} passed gate, {len(run_res.local_significant):,} B2 local-significant "
+            f"[total {time.perf_counter() - t_all:.1f}s]"
+        )
         return run_res
 
 

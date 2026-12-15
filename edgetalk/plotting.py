@@ -21,6 +21,7 @@ from scipy import sparse
 from scipy.ndimage import binary_closing, binary_fill_holes, gaussian_filter, label as nd_label
 from scipy.stats import spearmanr
 
+from .modalities import resolve_gene_names
 from .pipeline import DirectionResult
 from .spatial import (
     InterfaceGeometry,
@@ -115,10 +116,13 @@ def _cluster_indices(adata: Any, clusters: Any, cluster_key: str) -> np.ndarray:
 
 
 def _feature_vector(adata: Any, feature: str, *, layer: Optional[str] = None) -> np.ndarray:
-    var_names = list(map(str, adata.var_names))
-    if feature not in var_names:
-        raise KeyError(f"Gene/feature {feature!r} not found in adata.var_names.")
-    idx = var_names.index(feature)
+    names, _ = resolve_gene_names(adata, {str(feature)}, verbose=False)
+    if feature not in names:
+        raise KeyError(
+            f"Gene/feature {feature!r} not found in adata.var_names or standard adata.var symbol columns "
+            f"(var_names[:5]={list(adata.var_names[:5])}, var.columns={list(adata.var.columns)})."
+        )
+    idx = names.index(feature)
     col = adata.X[:, idx] if layer is None else adata.layers[layer][:, idx]
     return col.toarray().ravel().astype(np.float64) if sparse.issparse(col) else np.asarray(col, dtype=np.float64).ravel()
 

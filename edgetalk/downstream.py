@@ -10,16 +10,20 @@ from scipy import sparse
 from scipy.spatial import cKDTree
 from scipy.stats import mannwhitneyu, t as student_t, ttest_ind
 
+from .modalities import resolve_gene_names
 from .pipeline import DirectionResult, RunResult
 from .spatial import InterfaceGeometry, point_to_interface_distance, resolve_spatial_coordinates
 from .stats import bh_fdr
 
 
 def _gene_expression_vector(adata: Any, gene: str, *, layer: Optional[str] = None) -> np.ndarray:
-    var_names = list(map(str, adata.var_names))
-    if gene not in var_names:
-        raise KeyError(f"Gene {gene!r} not found in adata.var_names.")
-    idx = var_names.index(gene)
+    names, _ = resolve_gene_names(adata, {str(gene)}, verbose=False)
+    if gene not in names:
+        raise KeyError(
+            f"Gene {gene!r} not found in adata.var_names or standard adata.var symbol columns "
+            f"(var_names[:5]={list(adata.var_names[:5])}, var.columns={list(adata.var.columns)})."
+        )
+    idx = names.index(gene)
     col = adata.X[:, idx] if layer is None else adata.layers[layer][:, idx]
     return col.toarray().ravel().astype(np.float64) if sparse.issparse(col) else np.asarray(col, dtype=np.float64).ravel()
 
@@ -37,7 +41,11 @@ def compute_module_scores(
     For each module, each present gene is standardized across `cell_mask`
     (or all cells if None) and averaged across genes in the module.
     """
-    var_map = {str(g): i for i, g in enumerate(adata.var_names)}
+    wanted_genes = {str(g) for gs in modules.values() for g in gs}
+    resolved_names, _ = resolve_gene_names(adata, wanted_genes, verbose=False)
+    var_map: Dict[str, int] = {}
+    for i, g in enumerate(resolved_names):
+        var_map.setdefault(g, i)
     X = adata.X if layer is None else adata.layers[layer]
     mask = np.ones(adata.n_obs, dtype=bool) if cell_mask is None else np.asarray(cell_mask, dtype=bool)
     if mask.shape != (adata.n_obs,):
@@ -141,7 +149,8 @@ def compute_hotspot_deg(
     pct_non = np.mean(X_non > 0.0, axis=0)
     keep_genes = np.flatnonzero(np.maximum(pct_hot, pct_non) >= float(min_pct))
 
-    var_names = list(map(str, adata.var_names))
+    resolved_genes, _ = resolve_gene_names(adata, verbose=False)
+    var_names = list(resolved_genes)
     records: List[Dict[str, Any]] = []
     for gi in keep_genes:
         g_hot = X_hot[:, gi]

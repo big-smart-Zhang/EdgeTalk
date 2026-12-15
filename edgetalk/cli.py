@@ -98,6 +98,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         b2_n_null=args.b2_n_null,
         b2_seed=args.b2_seed,
         n_jobs=args.n_jobs,
+        verbose=not args.quiet,
         metabolite_obsm_key=args.metabolite_obsm_key,
         sensor_types=sensor_types,
         mature_mirna=mature,
@@ -254,6 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--b2-n-null", type=int, default=999)
     r.add_argument("--b2-seed", type=int, default=None)
     r.add_argument("--n-jobs", type=int, default=1)
+    r.add_argument("--quiet", action="store_true", help="Suppress stage progress messages")
     r.add_argument("--metabolite-obsm-key", default=None)
     r.add_argument("--sensor-types", default=None, help="Comma-separated MEBOCOST sensor types or 'all'")
     r.add_argument("--mature-mirna", default=None, help="TSV/CSV mature miRNA count/expression matrix")

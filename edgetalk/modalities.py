@@ -23,6 +23,80 @@ from .database import (
 )
 
 _ENZYME_BRACKET_RE = re.compile(r"\[[^\]]*\]$")
+_GENE_SYMBOL_VAR_CANDIDATES: Tuple[str, ...] = (
+    "feature_name",
+    "gene_symbols",
+    "gene_symbol",
+    "gene_name",
+    "gene_short_name",
+    "symbol",
+    "Symbol",
+    "HGNC",
+    "gene",
+)
+_ENSEMBL_RE = re.compile(r"^ENS[A-Z]*G\d+", re.IGNORECASE)
+
+
+def resolve_gene_names(
+    adata: Any,
+    reference_genes: Optional[set[str]] = None,
+    *,
+    verbose: bool = True,
+) -> Tuple[Tuple[str, ...], str]:
+    """Resolve gene symbols from adata.var_names, automatically falling back to adata.var symbol columns.
+
+    Handles datasets (e.g., 10x Xenium / Ensembl-indexed h5ad) where adata.var_names stores
+    Ensembl IDs (ENSG.../ENSMUSG...) while gene symbols live in adata.var['feature_name'] etc.
+    Never mutates `adata`.
+    """
+    var_names = tuple(str(v) for v in adata.var_names)
+    if reference_genes is not None:
+        if any(v in reference_genes for v in var_names):
+            return var_names, "var_names"
+    else:
+        sample = var_names[: min(50, len(var_names))]
+        is_ensembl = bool(sample) and (sum(bool(_ENSEMBL_RE.match(v)) for v in sample) / len(sample) >= 0.5)
+        if not is_ensembl:
+            return var_names, "var_names"
+
+    var_df = getattr(adata, "var", None)
+    if var_df is not None:
+        best_col: Optional[str] = None
+        best_syms: Optional[Tuple[str, ...]] = None
+        best_hits = 0
+        for col in _GENE_SYMBOL_VAR_CANDIDATES:
+            if col not in var_df.columns:
+                continue
+            vals = tuple("" if pd.isna(x) else str(x).strip() for x in var_df[col].tolist())
+            if reference_genes is None:
+                if any(vals):
+                    best_col, best_syms, best_hits = col, vals, 1
+                    break
+            else:
+                hits = sum(1 for v in set(vals) if v in reference_genes)
+                if hits > best_hits:
+                    best_col, best_syms, best_hits = col, vals, hits
+        if best_col is not None and best_syms is not None and best_hits > 0:
+            if verbose:
+                example = var_names[0] if var_names else ""
+                print(
+                    f"[EdgeTalk] Gene symbols auto-resolved from adata.var[{best_col!r}] "
+                    f"({best_hits} matched reference genes; adata.var_names example: {example!r})",
+                    flush=True,
+                )
+            return best_syms, f"var[{best_col!r}]"
+
+    return var_names, "var_names"
+
+
+def _extract_dense_by_positions(adata: Any, positions: Sequence[int], *, layer: Optional[str] = None) -> np.ndarray:
+    if not positions:
+        return np.empty((adata.n_obs, 0), dtype=np.float64)
+    X = adata.X if layer is None else adata.layers[layer]
+    mat = X[:, list(positions)]
+    if sparse.issparse(mat):
+        mat = mat.toarray()
+    return np.asarray(mat, dtype=np.float64)
 
 
 @dataclass(frozen=True)
@@ -109,12 +183,16 @@ def prepare_lr_modality(
     min_mean_expression: float = 0.0,
     ligands: Optional[Sequence[str]] = None,
     receptors: Optional[Sequence[str]] = None,
+    verbose: bool = True,
 ) -> PreparedModality:
     """Prepare full-slice LR expression matrices and feasibility mask."""
     db = database if isinstance(database, LRDatabase) else load_lr_database(species, custom_db=database)
-    var_names = tuple(str(v) for v in adata.var_names)
+    db_genes = set(db.interactions["ligand"]).union(db.interactions["receptor"])
+    var_names, gene_source = resolve_gene_names(adata, db_genes, verbose=verbose)
     var_set = set(var_names)
-    var_idx = {g: i for i, g in enumerate(var_names)}
+    var_idx: Dict[str, int] = {}
+    for i, g in enumerate(var_names):
+        var_idx.setdefault(g, i)
 
     lig_allow = set(map(str, ligands)) if ligands is not None else set(db.interactions["ligand"])
     rec_allow = set(map(str, receptors)) if receptors is not None else set(db.interactions["receptor"])
@@ -126,7 +204,10 @@ def prepare_lr_modality(
     ]
     cand_genes = sorted({g for pair in cand_pairs for g in pair})
     if not cand_genes:
-        raise ValueError("No ligand-receptor pairs overlap adata.var_names.")
+        raise ValueError(
+            f"No ligand-receptor pairs overlap adata gene names (checked var_names[:5]={list(adata.var_names[:5])}, "
+            f"var.columns={list(adata.var.columns)})."
+        )
 
     # Global expression filter matching reference core.py.
     X = adata.X
@@ -157,13 +238,13 @@ def prepare_lr_modality(
 
     return PreparedModality(
         modality="lr",
-        sender_matrix=_extract_dense(adata, s_feats),
-        receiver_matrix=_extract_dense(adata, r_feats),
+        sender_matrix=_extract_dense_by_positions(adata, [var_idx[g] for g in s_feats]),
+        receiver_matrix=_extract_dense_by_positions(adata, [var_idx[g] for g in r_feats]),
         sender_features=s_feats,
         receiver_features=r_feats,
         pairs=pairs_df,
         interaction_mask=_build_mask(s_feats, r_feats, valid_pairs),
-        metadata={"species": db.species, "database": db.source, "min_cells": int(min_cells)},
+        metadata={"species": db.species, "database": db.source, "min_cells": int(min_cells), "gene_source": gene_source},
     )
 
 
@@ -195,28 +276,32 @@ class MebocostEstimator:
         adata: Any,
         *,
         database: Optional[MetaboliteDatabase] = None,
+        verbose: bool = True,
     ) -> MetaboliteData:
         db = database or load_metabolite_database(self.species)
-        var_names = [str(v) for v in adata.var_names]
-        var_positions: Dict[str, List[int]] = {}
-        for idx, name in enumerate(var_names):
-            var_positions.setdefault(name, []).append(idx)
 
         # Group observed enzymes by HMDB_ID and direction (product vs substrate).
         prod_by_met: Dict[str, List[str]] = {}
         sub_by_met: Dict[str, List[str]] = {}
         met_order: List[str] = []
         seen_mets = set()
+        all_enzymes: set[str] = set()
 
         for hmdb, gene_str, direction in db.reactions[["HMDB_ID", "gene", "direction"]].itertuples(index=False, name=None):
             if hmdb not in seen_mets:
                 seen_mets.add(hmdb)
                 met_order.append(hmdb)
             genes = _parse_reaction_genes(gene_str)
+            all_enzymes.update(genes)
             if direction == "product":
                 prod_by_met.setdefault(hmdb, []).extend(genes)
             elif direction == "substrate":
                 sub_by_met.setdefault(hmdb, []).extend(genes)
+
+        var_names, _ = resolve_gene_names(adata, all_enzymes, verbose=verbose)
+        var_positions: Dict[str, List[int]] = {}
+        for idx, name in enumerate(var_names):
+            var_positions.setdefault(name, []).append(idx)
 
         X = adata.X
         X_csc = X.tocsc() if sparse.issparse(X) else None
@@ -248,7 +333,10 @@ class MebocostEstimator:
             cols_out.append(np.maximum(raw, 0.0))
 
         if not cols_out:
-            raise ValueError("No MEBOCOST metabolites have observed production enzymes in adata.")
+            raise ValueError(
+                "No MEBOCOST metabolites have observed production enzymes in adata "
+                f"(checked var_names[:5]={list(adata.var_names[:5])}, var.columns={list(adata.var.columns)})."
+            )
         matrix = np.column_stack(cols_out).astype(np.float64, copy=False)
         return MetaboliteData(
             matrix=matrix,
@@ -290,6 +378,7 @@ def prepare_metabolite_modality(
     metabolite_data: Optional[MetaboliteData] = None,
     metabolite_obsm_key: Optional[str] = None,
     database: Optional[MetaboliteDatabase] = None,
+    verbose: bool = True,
 ) -> PreparedModality:
     """Prepare full-slice Q95-scaled metabolite-sensor matrices and feasibility mask."""
     db = database or load_metabolite_database(species, sensor_types=sensor_types)
@@ -297,23 +386,30 @@ def prepare_metabolite_modality(
         if metabolite_obsm_key is not None and metabolite_obsm_key in adata.obsm:
             metabolite_data = load_metabolite_data_from_adata(adata, metabolite_obsm_key)
         else:
-            metabolite_data = MebocostEstimator(species=db.species).estimate(adata, database=db)
+            metabolite_data = MebocostEstimator(species=db.species).estimate(adata, database=db, verbose=verbose)
 
     obs_names = tuple(str(o) for o in adata.obs_names)
     if metabolite_data.obs_names != obs_names:
         raise ValueError("metabolite_data.obs_names must match adata.obs_names exactly.")
 
     met_idx = {m: i for i, m in enumerate(metabolite_data.metabolite_ids)}
-    var_set = set(str(v) for v in adata.var_names)
+    sensor_ref = set(db.sensors["sensor"].astype(str))
+    var_names, gene_source = resolve_gene_names(adata, sensor_ref, verbose=False)
+    var_idx: Dict[str, int] = {}
+    for i, g in enumerate(var_names):
+        var_idx.setdefault(g, i)
 
     pair_rows = db.sensors.drop_duplicates(["metabolite_id", "sensor"], keep="first")
     keep_mask = [
-        (m in met_idx) and (s in var_set)
+        (m in met_idx) and (s in var_idx)
         for m, s in pair_rows[["metabolite_id", "sensor"]].itertuples(index=False, name=None)
     ]
     pair_rows = pair_rows.loc[keep_mask].reset_index(drop=True)
     if pair_rows.empty:
-        raise ValueError("No MEBOCOST metabolite-sensor pairs overlap the input data.")
+        raise ValueError(
+            "No MEBOCOST metabolite-sensor pairs overlap the input data "
+            f"(checked var_names[:5]={list(adata.var_names[:5])}, var.columns={list(adata.var.columns)})."
+        )
 
     valid_pairs = list(pair_rows[["metabolite_id", "sensor"]].itertuples(index=False, name=None))
     sel_mets = {m for m, _ in valid_pairs}
@@ -322,7 +418,7 @@ def prepare_metabolite_modality(
 
     s_cols = np.asarray([met_idx[m] for m in s_feats], dtype=np.int64)
     s_mat_scaled, s_q95 = _scale_matrix_q95(np.maximum(metabolite_data.matrix[:, s_cols], 0.0))
-    r_mat_scaled, r_q95 = _scale_matrix_q95(_extract_dense(adata, r_feats))
+    r_mat_scaled, r_q95 = _scale_matrix_q95(_extract_dense_by_positions(adata, [var_idx[s] for s in r_feats]))
 
     pairs_df = pd.DataFrame({
         "sender_feature": pair_rows["metabolite_id"].astype(str),
@@ -347,6 +443,7 @@ def prepare_metabolite_modality(
             "sender_scale_q95": s_q95,
             "receiver_scale_q95": r_q95,
             "metabolite_source": metabolite_data.source,
+            "gene_source": gene_source,
         },
     )
 
@@ -424,6 +521,7 @@ def prepare_mirna_modality(
     target_reference_scope: str = "within_cluster",
     min_target_detection: float = 0.10,
     database: Optional[MiRTalkDatabase] = None,
+    verbose: bool = True,
 ) -> PreparedModality:
     """Prepare full-slice Q95-scaled joint positive+negative miRNA-target matrices."""
     if (mature is None) == (not gene_proxy):
@@ -439,7 +537,11 @@ def prepare_mirna_modality(
     if not np.isfinite(counts.data).all() or np.any(counts.data < 0):
         raise ValueError("RNA count matrix must contain finite nonnegative counts.")
 
-    db = database or load_mirtalk_database(species, target_genes=list(map(str, count_obj.var_names)))
+    full_db = database or load_mirtalk_database(species)
+    count_var_names, gene_source = resolve_gene_names(
+        count_obj, set(full_db.interactions["target_gene"].astype(str)), verbose=verbose
+    )
+    db = database or load_mirtalk_database(species, target_genes=list(count_var_names))
     interactions = db.interactions
 
     # Match senders (mature or host-gene proxy).
@@ -473,12 +575,17 @@ def prepare_mirna_modality(
         mat_idx = {f: i for i, f in enumerate(mature.mature_features)}
         source_mode = "mature"
     else:
-        var_set = set(str(v) for v in adata.var_names)
+        sender_var_names, _ = resolve_gene_names(
+            adata, set(db.source_mappings["gene"].astype(str)), verbose=False
+        )
+        sender_var_idx: Dict[str, int] = {}
+        for i, g in enumerate(sender_var_names):
+            sender_var_idx.setdefault(g, i)
         maps = db.source_mappings.loc[
-            db.source_mappings["gene"].isin(var_set), ["miRNA_mature", "gene"]
+            db.source_mappings["gene"].isin(sender_var_idx), ["miRNA_mature", "gene"]
         ].drop_duplicates(["miRNA_mature", "gene"], keep="first")
         if maps.empty:
-            raise ValueError("No miRNA host genes matched adata.var_names.")
+            raise ValueError("No miRNA host genes matched adata gene names.")
         maps = maps.copy()
         maps["_mo"] = np.arange(len(maps))
         rel = interactions.copy()
@@ -491,7 +598,9 @@ def prepare_mirna_modality(
         source_mode = "gene_proxy"
 
     # Filter target genes to >= min_target_detection among library_size > 0 spots.
-    count_var_idx = {str(g): i for i, g in enumerate(count_obj.var_names)}
+    count_var_idx: Dict[str, int] = {}
+    for i, g in enumerate(count_var_names):
+        count_var_idx.setdefault(g, i)
     runtime = runtime.loc[runtime["target_gene"].isin(count_var_idx)].reset_index(drop=True)
     lib_size = np.asarray(counts.sum(axis=1), dtype=np.float64).ravel()
     measured = lib_size > 0
@@ -573,7 +682,7 @@ def prepare_mirna_modality(
         s_cols = np.asarray([mat_idx[f] for f in s_feats], dtype=np.int64)
         s_raw = np.maximum(mature.matrix[:, s_cols], 0.0)
     else:
-        s_raw = np.maximum(_extract_dense(adata, s_feats), 0.0)
+        s_raw = np.maximum(_extract_dense_by_positions(adata, [sender_var_idx[f] for f in s_feats]), 0.0)
 
     s_mat_scaled, s_q95 = _scale_matrix_q95(s_raw)
     r_mat_scaled, r_q95 = _scale_matrix_q95(scores)
@@ -604,6 +713,7 @@ def prepare_mirna_modality(
             "target_lower_tail_threshold": target_lower_tail_threshold,
             "sender_scale_q95": s_q95,
             "receiver_scale_q95": r_q95,
+            "gene_source": gene_source,
         },
     )
 
@@ -613,6 +723,7 @@ __all__ = [
     "MatureMiRNAData",
     "PreparedModality",
     "MebocostEstimator",
+    "resolve_gene_names",
     "load_metabolite_data_from_adata",
     "prepare_lr_modality",
     "prepare_metabolite_modality",

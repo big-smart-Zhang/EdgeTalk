@@ -66,11 +66,12 @@ print(result.significant.head())
 
 ```python
 model = et.EdgeTalk(
-    adata,
+    adata,                      # raw nonnegative RNA counts in adata.X (do NOT normalize_total/log1p; auto Q95-scaled)
     cluster_key="cell_type",
     modality="metabolite",
     species="human",
-    # Uses built-in MebocostEstimator automatically, or pass metabolite_obsm_key="edgetalk_metabolite_scores"
+    # Uses built-in MebocostEstimator automatically (auto-resolves adata.var["feature_name"] if var_names are Ensembl IDs),
+    # or pass metabolite_obsm_key="edgetalk_metabolite_scores"
     sensor_types=("Receptor", "Nuclear Receptor"),
     dis_thr=500.0,
 )

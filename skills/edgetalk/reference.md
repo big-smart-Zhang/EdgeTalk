@@ -47,7 +47,8 @@ All three modalities (`lr`, `metabolite`, `mirna`) execute the same core stages:
 
 ## CLI Subcommands
 
-- `edgetalk run`: Execute core OT + support + Neff + B2 across specified or all off-diagonal directions.
+- `edgetalk inspect`: Read-only one-shot pre-flight check reporting species inference, gene-symbol resolution & DB overlap, `adata.X` expression scale warnings, multi-slice detection, spatial coordinate unit & recommended smoothing preset, candidate `cluster_key` columns, directly adjacent cluster pairs (`n_direct_edges > 0`), and empirical peak RAM / runtime estimates (`--json` supported).
+- `edgetalk run`: Execute core OT + support + Neff + B2 across specified or all off-diagonal directions (`--skip-b2`, `--spatial-unit`, `--um-per-pixel`, `--quiet`).
 - `edgetalk deg`: Run local B2 hotspot vs non-hotspot DEG (`--control-feature` optional, `--log1p-input auto|true|false` — under `auto`, raw integer counts from `metabolite`/`mirna` are library-size normalized to linear CP10K with `pseudocount=0.01` and never `expm1`-inverted) and optional volcano PDF.
 - `edgetalk distance`: Compute multi-sample binned single-gene expression vs boundary distance and optional line PDF.
 - `edgetalk plot`: Render `hotspot`, `feature`, `celltypes`, `bars`, or `chord` PDFs from a saved run (supports `--sigma-um`, `--grid-um`, `--min-local-density`, `--boundary`, `--component-color`, `--component-top-n`).

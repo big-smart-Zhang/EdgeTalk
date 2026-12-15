@@ -945,8 +945,13 @@ def plot_feature_hotspot(
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Unified dispatcher for plot_gene_hotspot (nonnegative) and plot_module_hotspot (signed)."""
-    if isinstance(feature, str) and feature in adata.var_names and not signed:
-        return plot_gene_hotspot(adata, feature, **kwargs)
+    if isinstance(feature, str) and not signed:
+        if feature in adata.var_names:
+            return plot_gene_hotspot(adata, feature, **kwargs)
+        if feature not in adata.obs:
+            resolved, _ = resolve_gene_names(adata, {feature}, verbose=False)
+            if feature in resolved:
+                return plot_gene_hotspot(adata, feature, **kwargs)
     return plot_module_hotspot(adata, feature, **kwargs)
 
 

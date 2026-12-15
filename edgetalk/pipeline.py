@@ -199,7 +199,11 @@ class RunResult:
         directions: Dict[Tuple[str, str], DirectionResult] = {}
         for entry in manifest["directions"]:
             d_dir = root / "directions" / entry["dir"]
-            summary = pd.read_csv(d_dir / "summary.csv")
+            sum_csv = d_dir / "summary.csv"
+            try:
+                summary = pd.read_csv(sum_csv) if sum_csv.is_file() else pd.DataFrame()
+            except pd.errors.EmptyDataError:
+                summary = pd.DataFrame()
             idx_npz = np.load(d_dir / "obs_indices.npz")
             t_mats = {}
             for key, fname in entry.get("transport_index", {}).items():
@@ -341,12 +345,24 @@ class EdgeTalk:
             um_per_pixel=um_per_pixel,
             return_info=True,
         )
-        self.labels = adata.obs[self.cluster_key].astype(str).to_numpy()
+        raw_series = adata.obs[self.cluster_key]
+        is_na = pd.isna(raw_series).to_numpy(dtype=bool)
+        str_vals = raw_series.astype(str).str.strip().to_numpy(dtype=str)
+        is_missing = is_na | (str_vals == "") | np.isin(np.char.lower(str_vals), ("nan", "none", "<na>"))
+        self.labels = np.where(is_missing, "", str_vals)
+        self.n_missing_labels = int(np.count_nonzero(is_missing))
 
         self.dis_thr = defaults["dis_thr"] if dis_thr == "auto" else (None if dis_thr is None else float(dis_thr))
         self.verbose = bool(verbose)
         validate_spatial_scale(self.coord_info, self.dis_thr)
         self._log(format_spatial_summary(self.coord_info, self.dis_thr))
+        if self.n_missing_labels > 0:
+            n_valid = int(len(self.labels) - self.n_missing_labels)
+            n_clusters = len({c for c in self.labels.tolist() if c})
+            self._log(
+                f"[EdgeTalk] Excluded {self.n_missing_labels:,} cell(s) with missing {self.cluster_key!r} labels "
+                f"({n_valid:,} labeled cells retained across {n_clusters} clusters)"
+            )
         edge_scale = (
             defaults["graph_max_edge_length_scale"]
             if graph_max_edge_length_scale == "auto"
@@ -434,7 +450,12 @@ class EdgeTalk:
             print(message, flush=True)
 
     def _default_directions(self) -> List[Tuple[str, str]]:
-        clusters = sorted(set(self.labels.tolist()))
+        clusters = sorted(c for c in set(self.labels.tolist()) if c)
+        if len(clusters) < 2:
+            raise ValueError(
+                f"At least 2 non-missing clusters in adata.obs[{self.cluster_key!r}] are required "
+                f"(found {len(clusters)}: {clusters}; excluded {self.n_missing_labels:,} missing-label cells)."
+            )
         return [(s, r) for s in clusters for r in clusters if s != r]
 
     def run_direction(
@@ -714,6 +735,7 @@ class EdgeTalk:
                 "um_per_pixel": self.um_per_pixel,
                 "spatial_coordinates": self.coord_info.to_dict(),
                 "gene_source": self.prepared.metadata.get("gene_source", "var_names"),
+                "excluded_missing_label_cells": self.n_missing_labels,
                 "dis_thr": self.dis_thr,
                 "eps_p": self.eps_p,
                 "penalty_coef": self.penalty_coef,

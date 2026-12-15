@@ -48,7 +48,7 @@ All three modalities (`lr`, `metabolite`, `mirna`) execute the same core stages:
 ## CLI Subcommands
 
 - `edgetalk run`: Execute core OT + support + Neff + B2 across specified or all off-diagonal directions.
-- `edgetalk deg`: Run local B2 hotspot vs non-hotspot DEG (`--control-feature` optional) and optional volcano PDF.
+- `edgetalk deg`: Run local B2 hotspot vs non-hotspot DEG (`--control-feature` optional, `--log1p-input auto|true|false` — under `auto`, raw integer counts from `metabolite`/`mirna` are library-size normalized to linear CP10K with `pseudocount=0.01` and never `expm1`-inverted) and optional volcano PDF.
 - `edgetalk distance`: Compute multi-sample binned single-gene expression vs boundary distance and optional line PDF.
 - `edgetalk plot`: Render `hotspot`, `feature`, `celltypes`, `bars`, or `chord` PDFs from a saved run (supports `--sigma-um`, `--grid-um`, `--min-local-density`, `--boundary`, `--component-color`, `--component-top-n`).
 - `edgetalk info`: Print installed version and supported modalities/species.

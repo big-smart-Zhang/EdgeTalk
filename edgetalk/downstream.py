@@ -82,8 +82,10 @@ def compute_hotspot_deg(
     method: str = "mannwhitneyu",
     min_cells_per_group: int = 10,
     min_pct: float = 0.05,
-    pseudocount: float = 1e-6,
-    log1p_input: bool = True,
+    pseudocount: Optional[float] = None,
+    log1p_input: bool | str = "auto",
+    normalize_counts: bool = True,
+    target_sum: float = 1e4,
 ) -> pd.DataFrame:
     """Differential expression between B2 local hotspot cells and non-hotspot cells.
 
@@ -99,6 +101,12 @@ def compute_hotspot_deg(
         (local vs non-local receptor/sensor-positive comparison).
     method : {'mannwhitneyu', 'welch_t'}
         Two-sided per-gene statistical test followed by Benjamini-Hochberg FDR.
+    log1p_input : {'auto', True, False}
+        Whether the input expression matrix is already log1p-transformed.
+        Under `'auto'` (default), raw integer counts (standard for `metabolite` and `mirna`
+        modalities) or high-magnitude linear values (>20) are NEVER passed through `expm1`;
+        raw integer counts are library-size normalized to linear CP10K (`target_sum=1e4`)
+        when `normalize_counts=True` before computing `log2FC` and rank tests.
     """
     if role not in ("receiver", "sender"):
         raise ValueError("role must be 'receiver' or 'sender'.")
@@ -145,6 +153,51 @@ def compute_hotspot_deg(
     X_hot = np.asarray(X_hot, dtype=np.float64)
     X_non = np.asarray(X_non, dtype=np.float64)
 
+    # Determine input expression scale safely so raw counts (metabolite/mirna) are NEVER expm1-inverted.
+    pos_hot = X_hot[np.isfinite(X_hot) & (X_hot > 0.0)]
+    pos_non = X_non[np.isfinite(X_non) & (X_non > 0.0)]
+    max_val = max(float(pos_hot.max()) if pos_hot.size else 0.0, float(pos_non.max()) if pos_non.size else 0.0)
+    has_pos = (pos_hot.size + pos_non.size) > 0
+    is_int_counts = bool(
+        has_pos
+        and (pos_hot.size == 0 or np.all(np.abs(pos_hot - np.rint(pos_hot)) < 1e-6))
+        and (pos_non.size == 0 or np.all(np.abs(pos_non - np.rint(pos_non)) < 1e-6))
+    )
+
+    if isinstance(log1p_input, str):
+        if log1p_input.strip().lower() != "auto":
+            raise ValueError("log1p_input must be 'auto', True, or False.")
+        has_uns_log1p = isinstance(getattr(adata, "uns", None), Mapping) and ("log1p" in adata.uns)
+        if is_int_counts:
+            use_log1p = False
+            do_cp10k = bool(normalize_counts)
+        elif max_val > 20.0:
+            use_log1p = False
+            do_cp10k = False
+        elif direction_result.modality in ("metabolite", "mirna") and layer is None and not has_uns_log1p:
+            use_log1p = False
+            do_cp10k = False
+        else:
+            use_log1p = True
+            do_cp10k = False
+    else:
+        use_log1p = bool(log1p_input)
+        if use_log1p and max_val > 25.0:
+            raise ValueError(
+                f"log1p_input=True cannot be applied to values with max={max_val:.3g} (>25); "
+                "input appears to be raw counts or linear expression. "
+                "Pass log1p_input=False or log1p_input='auto'."
+            )
+        do_cp10k = (not use_log1p) and is_int_counts and bool(normalize_counts)
+
+    if do_cp10k:
+        lib_hot = X_hot.sum(axis=1, keepdims=True)
+        lib_non = X_non.sum(axis=1, keepdims=True)
+        X_hot = np.divide(X_hot * float(target_sum), lib_hot, out=np.zeros_like(X_hot), where=lib_hot > 0.0)
+        X_non = np.divide(X_non * float(target_sum), lib_non, out=np.zeros_like(X_non), where=lib_non > 0.0)
+
+    pc = float(pseudocount) if pseudocount is not None else (0.01 if (do_cp10k or (not use_log1p and max_val > 20.0)) else 1e-6)
+
     pct_hot = np.mean(X_hot > 0.0, axis=0)
     pct_non = np.mean(X_non > 0.0, axis=0)
     keep_genes = np.flatnonzero(np.maximum(pct_hot, pct_non) >= float(min_pct))
@@ -157,12 +210,12 @@ def compute_hotspot_deg(
         g_non = X_non[:, gi]
         m_hot = float(g_hot.mean())
         m_non = float(g_non.mean())
-        if log1p_input:
+        if use_log1p:
             lin_hot = float(np.expm1(g_hot).mean())
             lin_non = float(np.expm1(g_non).mean())
-            log2fc = float(np.log2((lin_hot + pseudocount) / (lin_non + pseudocount)))
+            log2fc = float(np.log2((lin_hot + pc) / (lin_non + pc)))
         else:
-            log2fc = float(np.log2((m_hot + pseudocount) / (m_non + pseudocount)))
+            log2fc = float(np.log2((m_hot + pc) / (m_non + pc)))
 
         if np.all(g_hot == g_hot[0]) and np.all(g_non == g_non[0]) and g_hot[0] == g_non[0]:
             stat, pval = 0.0, 1.0

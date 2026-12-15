@@ -128,6 +128,9 @@ def _cmd_deg(args: argparse.Namespace) -> int:
     adata = ad.read_h5ad(args.h5ad)
     run_res = RunResult.load(args.run_dir)
     d_res = run_res.get_direction(args.sender, args.receiver)
+    log1p_val: bool | str = (
+        "auto" if args.log1p_input == "auto" else (args.log1p_input == "true")
+    )
     deg = compute_hotspot_deg(
         adata,
         d_res,
@@ -136,6 +139,7 @@ def _cmd_deg(args: argparse.Namespace) -> int:
         role=args.role,
         control_feature=args.control_feature,
         method=args.method,
+        log1p_input=log1p_val,
     )
     out_csv = Path(args.out_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -276,6 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--role", default="receiver", choices=("receiver", "sender"))
     d.add_argument("--control-feature", default=None)
     d.add_argument("--method", default="mannwhitneyu", choices=("mannwhitneyu", "welch_t"))
+    d.add_argument("--log1p-input", default="auto", choices=("auto", "true", "false"), help="Input scale: 'auto' detects raw counts (CP10K, no expm1) vs log1p")
     d.add_argument("--out-csv", required=True)
     d.add_argument("--volcano-pdf", default=None)
     d.set_defaults(func=_cmd_deg)

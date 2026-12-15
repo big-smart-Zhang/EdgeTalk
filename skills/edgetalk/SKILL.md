@@ -118,6 +118,8 @@ et.plot_direction_summary_bars(agg, save_path="figures/summary_bars.pdf")
 et.plot_communication_chord(agg, adata=adata, cluster_key="annotation", save_path="figures/network.pdf")
 
 # 6. Hotspot vs non-hotspot DEG volcano & mean ± 95% CI module bars
+# Note: log1p_input="auto" automatically detects raw counts (metabolite/mirna) and normalizes to linear CP10K
+# (NEVER applying expm1 to raw counts), while handling log1p expression cleanly for lr.
 deg = et.compute_hotspot_deg(adata, d_res, "PLAU", "PLAUR", role="receiver", control_feature="PLAUR")
 et.plot_hotspot_deg_volcano(deg, save_path="figures/volcano.pdf")
 # compare_hotspot_groups + plot_group_ci_bars for module / neighborhood CI bars

@@ -22,7 +22,7 @@ All three modalities (`lr`, `metabolite`, `mirna`) execute the same core stages:
 | Input `adata.X` scale | Log-normalized expression | Raw nonnegative RNA counts (no `normalize_total`/`log1p`) | Linear integer RNA counts (no `normalize_total`/`log1p`) |
 | `dis_thr` | `200.0` | `500.0` | `None` (unbounded) |
 | `graph_max_edge_length_scale` | `1.0` | `1.0` | `None` (unpruned) |
-| `support_permutations` | `1000` | `999` | `999` |
+| `support_permutations` | `100000` | `100000` | `100000` |
 | `support_seed` | `123` | `1` | `1` |
 | `b2_seed` | `2718` | `20261110` | `20261110` |
 | Full-slice Q95 scaling | No | Yes | Yes |

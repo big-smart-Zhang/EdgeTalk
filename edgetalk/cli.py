@@ -375,8 +375,8 @@ def inspect_adata(
             pair_scale = min(4.0, max(0.3, n_cand / 500.0))
             cell_scale = max(0.15, (n_obs / 50000.0) ** 0.75)
             par_div = max(1.0, (eff_jobs / 4.0) ** 0.65)
-            fast_per_dir_min = max(0.05, 0.35 * cell_scale * pair_scale / par_div)
-            b2_per_dir_min = max(0.3, 6.0 * cell_scale * min(2.0, pair_scale) / par_div)
+            fast_per_dir_min = max(0.10, 0.75 * cell_scale * pair_scale / par_div)
+            b2_per_dir_min = max(0.4, 6.5 * cell_scale * min(2.0, pair_scale) / par_div)
 
             rec_notes: List[str] = []
             if env_info["ram_gb"] is not None and est_ram_hi > 0.75 * env_info["ram_gb"]:

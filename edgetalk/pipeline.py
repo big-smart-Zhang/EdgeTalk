@@ -254,21 +254,21 @@ _MODALITY_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "graph_max_edge_length_scale": 1.0,
         "support_permutations": 100_000,
         "support_seed": 123,
-        "b2_seed": 2718,
+        "b2_seed": 123,
     },
     "metabolite": {
         "dis_thr": 500.0,
         "graph_max_edge_length_scale": 1.0,
         "support_permutations": 100_000,
         "support_seed": 1,
-        "b2_seed": 20261110,
+        "b2_seed": 123,
     },
     "mirna": {
         "dis_thr": None,
         "graph_max_edge_length_scale": None,
         "support_permutations": 100_000,
         "support_seed": 1,
-        "b2_seed": 20261110,
+        "b2_seed": 123,
     },
 }
 

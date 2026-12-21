@@ -24,7 +24,7 @@ All three modalities (`lr`, `metabolite`, `mirna`) execute the same core stages:
 | `graph_max_edge_length_scale` | `1.0` | `1.0` | `None` (unpruned) |
 | `support_permutations` | `100000` | `100000` | `100000` |
 | `support_seed` | `123` | `1` | `1` |
-| `b2_seed` | `2718` | `20261110` | `20261110` |
+| `b2_seed` | `123` | `123` | `123` |
 | Full-slice Q95 scaling | No | Yes | Yes |
 
 ## Output File Layout

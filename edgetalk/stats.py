@@ -389,7 +389,7 @@ def test_b2(
     geometry: ProductGraphGeometry,
     *,
     n_null: int = 999,
-    seed: int = 20261110,
+    seed: int = 123,
     p_cutoff: float = 0.05,
     min_sender_cells: int = 3,
     min_receiver_cells: int = 3,

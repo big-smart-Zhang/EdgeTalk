@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import warnings
@@ -51,6 +52,9 @@ class ProductGraphGeometry:
     smoothing_operator: csr_matrix  # I + 10 * L_norm
     smoothed_opportunity: np.ndarray
     accessible_cutoff: float
+    smoothing_operator_f32: Optional[csr_matrix] = None
+    dense_inverse: Optional[np.ndarray] = None
+    bin_indptr: Optional[np.ndarray] = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,109 @@ def cg_solve(operator: csr_matrix, rhs: np.ndarray, *, tol: float = 2e-6, maxite
     if info:
         raise RuntimeError(f"B2 CG solver failed to converge: info={info}")
     return np.asarray(sol, dtype=np.float64)
+
+
+def cg_solve_batch(
+    operator: csr_matrix,
+    rhs_matrix: np.ndarray,
+    *,
+    tol: float = 2e-6,
+    maxiter: int = 100,
+    operator_f32: Optional[csr_matrix] = None,
+    dense_inverse: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Solve SPD linear system A X = B for multiple RHS columns simultaneously.
+
+    Uses exact dense inverse GEMM for small product graphs (n_nodes <= 1500) and
+    mixed-precision batched SpMM CG (float32 warm-start + exact float64 residual
+    verification and polish to `tol`) for larger graphs.
+    """
+    B_mat = np.ascontiguousarray(rhs_matrix, dtype=np.float64)
+    if B_mat.ndim == 1:
+        B_mat = B_mat[:, None]
+    n_nodes, n_rhs = B_mat.shape
+    if n_nodes == 0 or n_rhs == 0:
+        return np.zeros((n_nodes, n_rhs), dtype=np.float64)
+    if dense_inverse is not None:
+        return np.ascontiguousarray(dense_inverse @ B_mat, dtype=np.float64)
+
+    b_norm2 = np.sum(B_mat * B_mat, axis=0)
+    tol2 = (float(tol) * float(tol)) * b_norm2
+    nonzero_cols = b_norm2 > 0.0
+    if not np.any(nonzero_cols):
+        return np.zeros((n_nodes, n_rhs), dtype=np.float64)
+
+    # Stage 1: float32 batched CG warm-start (halves SpMM memory bandwidth & doubles SIMD width).
+    if operator_f32 is not None and float(tol) >= 1e-7:
+        B32 = np.ascontiguousarray(B_mat, dtype=np.float32)
+        X32 = np.zeros_like(B32)
+        R32 = B32.copy()
+        P32 = R32.copy()
+        rs_old = np.sum(R32 * R32, axis=0, dtype=np.float64)
+        tol32 = min(float(tol) * 0.75, 1.5e-6) if float(tol) >= 1e-6 else 1e-5
+        tol2_32 = (tol32 * tol32) * np.maximum(rs_old, 1e-30)
+        active32 = nonzero_cols & (rs_old > tol2_32)
+        max_f32 = min(int(maxiter), 45)
+        for _ in range(max_f32):
+            if not np.any(active32):
+                break
+            AP32 = operator_f32 @ P32
+            pAp = np.sum(P32 * AP32, axis=0, dtype=np.float64)
+            good = active32 & (pAp > 0.0)
+            alpha = np.where(good, rs_old / np.maximum(pAp, 1e-300), 0.0).astype(np.float32)
+            X32 += P32 * alpha
+            R32 -= AP32 * alpha
+            rs_new = np.sum(R32 * R32, axis=0, dtype=np.float64)
+            beta = np.where(good & (rs_old > 0.0), rs_new / np.maximum(rs_old, 1e-300), 0.0).astype(np.float32)
+            P32 = R32 + P32 * beta
+            rs_old = rs_new
+            active32 = good & (rs_old > tol2_32)
+        X = np.ascontiguousarray(X32, dtype=np.float64)
+        del B32, X32, R32, P32
+        R = B_mat - (operator @ X)
+    else:
+        X = np.zeros((n_nodes, n_rhs), dtype=np.float64)
+        R = B_mat.copy()
+
+    # Stage 2: exact float64 residual verification & batched CG polish to `tol`.
+    rs_old = np.sum(R * R, axis=0)
+    active = nonzero_cols & (rs_old > tol2)
+    if np.any(active):
+        P = R.copy()
+        for _ in range(int(maxiter)):
+            if not np.any(active):
+                break
+            idx = np.flatnonzero(active)
+            if idx.size >= int(0.75 * n_rhs):
+                AP = operator @ P
+                pAp = np.sum(P * AP, axis=0)
+                good = active & (pAp > 0.0)
+                alpha = np.where(good, rs_old / np.maximum(pAp, 1e-300), 0.0)
+                X += P * alpha
+                R -= AP * alpha
+                rs_new = np.sum(R * R, axis=0)
+                beta = np.where(good & (rs_old > 0.0), rs_new / np.maximum(rs_old, 1e-300), 0.0)
+                P = R + P * beta
+                rs_old = rs_new
+                active = good & (rs_old > tol2)
+            else:
+                Pa = np.ascontiguousarray(P[:, idx])
+                AP = operator @ Pa
+                pAp = np.sum(Pa * AP, axis=0)
+                good = pAp > 0.0
+                alpha = np.where(good, rs_old[idx] / np.maximum(pAp, 1e-300), 0.0)
+                X[:, idx] += Pa * alpha
+                R[:, idx] -= AP * alpha
+                rs_new = np.sum(R[:, idx] * R[:, idx], axis=0)
+                beta = np.where(good & (rs_old[idx] > 0.0), rs_new / np.maximum(rs_old[idx], 1e-300), 0.0)
+                P[:, idx] = R[:, idx] + Pa * beta
+                rs_old[idx] = rs_new
+                active[idx] = good & (rs_new > tol2[idx])
+        if np.any(active):
+            raise RuntimeError(
+                f"B2 batched CG solver failed to converge for {int(np.count_nonzero(active))}/{n_rhs} RHS columns."
+            )
+    return X
 
 
 @dataclass(frozen=True)
@@ -723,51 +830,65 @@ def _chunked_dijkstra_submatrix(
     limit: float,
     chunk_size: int = 256,
     cast_float32: bool = False,
+    n_jobs: int = 1,
+    sort_row_major: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute finite reachable (row, col, dist) triplets in bounded memory chunks."""
     n_s, n_r = len(sender_indices), len(receiver_indices)
     if n_s == 0 or n_r == 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
 
-    rows_list: List[np.ndarray] = []
-    cols_list: List[np.ndarray] = []
-    vals_list: List[np.ndarray] = []
+    n_workers = max(1, int(n_jobs))
+    eff_chunk = min(int(chunk_size), 128) if n_workers > 1 else int(chunk_size)
 
     if n_s <= n_r:
-        for start in range(0, n_s, chunk_size):
-            stop = min(start + chunk_size, n_s)
+        starts = list(range(0, n_s, eff_chunk))
+
+        def _chunk_s(start: int) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+            stop = min(start + eff_chunk, n_s)
             sub = dijkstra(graph, directed=False, indices=sender_indices[start:stop], limit=limit)[:, receiver_indices]
             ok = np.isfinite(sub)
             if np.isfinite(limit):
                 ok &= sub <= limit
             rr, cc = np.nonzero(ok)
-            if rr.size:
-                rows_list.append(rr.astype(np.int64) + start)
-                cols_list.append(cc.astype(np.int64))
-                v = sub[rr, cc].astype(np.float32).astype(np.float64) if cast_float32 else sub[rr, cc].astype(np.float64)
-                vals_list.append(v)
+            if not rr.size:
+                return None
+            v = sub[rr, cc].astype(np.float32).astype(np.float64) if cast_float32 else sub[rr, cc].astype(np.float64)
+            return rr.astype(np.int64) + start, cc.astype(np.int64), v
+
+        if n_workers > 1 and len(starts) > 1:
+            with ThreadPoolExecutor(max_workers=min(n_workers, len(starts))) as pool:
+                chunks = [c for c in pool.map(_chunk_s, starts) if c is not None]
+        else:
+            chunks = [c for s0 in starts if (c := _chunk_s(s0)) is not None]
     else:
-        for start in range(0, n_r, chunk_size):
-            stop = min(start + chunk_size, n_r)
+        starts = list(range(0, n_r, eff_chunk))
+
+        def _chunk_r(start: int) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+            stop = min(start + eff_chunk, n_r)
             sub = dijkstra(graph, directed=False, indices=receiver_indices[start:stop], limit=limit)[:, sender_indices]
             ok = np.isfinite(sub)
             if np.isfinite(limit):
                 ok &= sub <= limit
             cc_local, rr = np.nonzero(ok)
-            if rr.size:
-                rows_list.append(rr.astype(np.int64))
-                cols_list.append(cc_local.astype(np.int64) + start)
-                v = sub[cc_local, rr].astype(np.float32).astype(np.float64) if cast_float32 else sub[cc_local, rr].astype(np.float64)
-                vals_list.append(v)
+            if not rr.size:
+                return None
+            v = sub[cc_local, rr].astype(np.float32).astype(np.float64) if cast_float32 else sub[cc_local, rr].astype(np.float64)
+            return rr.astype(np.int64), cc_local.astype(np.int64) + start, v
 
-    if not vals_list:
+        if n_workers > 1 and len(starts) > 1:
+            with ThreadPoolExecutor(max_workers=min(n_workers, len(starts))) as pool:
+                chunks = [c for c in pool.map(_chunk_r, starts) if c is not None]
+        else:
+            chunks = [c for s0 in starts if (c := _chunk_r(s0)) is not None]
+
+    if not chunks:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
 
-    rows = np.concatenate(rows_list)
-    cols = np.concatenate(cols_list)
-    vals = np.concatenate(vals_list)
-    if n_s > n_r:
-        # Match row-major order (sender, receiver) deterministically.
+    rows = np.concatenate([c[0] for c in chunks])
+    cols = np.concatenate([c[1] for c in chunks])
+    vals = np.concatenate([c[2] for c in chunks])
+    if sort_row_major and n_s > n_r:
         order = np.argsort(rows * n_r + cols, kind="stable")
         rows, cols, vals = rows[order], cols[order], vals[order]
     return rows, cols, vals
@@ -780,6 +901,7 @@ def compute_spatial_cost(
     *,
     dis_thr: Optional[float] = 200.0,
     normalize_globally: bool = True,
+    n_jobs: int = 1,
 ) -> csr_matrix:
     """Compute sparse normalized shortest-path OT cost matrix M_sp (n_sender x n_receiver)."""
     sender_indices = np.asarray(sender_indices, dtype=np.int64)
@@ -789,8 +911,15 @@ def compute_spatial_cost(
         return csr_matrix((n_s, n_r), dtype=float)
 
     limit = np.inf if dis_thr is None else float(dis_thr)
+    # CSR construction sorts (row, col) in O(nnz) C++, avoiding an O(nnz log nnz) argsort.
     rows, cols, vals = _chunked_dijkstra_submatrix(
-        graph.undirected, sender_indices, receiver_indices, limit=limit, cast_float32=False,
+        graph.undirected,
+        sender_indices,
+        receiver_indices,
+        limit=limit,
+        cast_float32=False,
+        n_jobs=n_jobs,
+        sort_row_major=False,
     )
     if rows.size == 0:
         return csr_matrix((n_s, n_r), dtype=float)
@@ -802,7 +931,9 @@ def compute_spatial_cost(
             max_val = float(vals.max())
             if max_val > 0:
                 vals = vals / max_val
-    return csr_matrix((vals, (rows, cols)), shape=(n_s, n_r))
+    mat = csr_matrix((vals, (rows, cols)), shape=(n_s, n_r))
+    mat.sort_indices()
+    return mat
 
 
 def prepare_b2_geometry(
@@ -814,6 +945,8 @@ def prepare_b2_geometry(
     dis_thr: Optional[float] = 200.0,
     n_distance_bins: int = 20,
     smoothing_lambda: float = 10.0,
+    precomputed_distances: Optional[csr_matrix] = None,
+    n_jobs: int = 1,
 ) -> ProductGraphGeometry:
     """Build exact B2 4D product-space patch geometry for one direction."""
     sender_indices = np.asarray(sender_indices, dtype=np.int64)
@@ -828,9 +961,28 @@ def prepare_b2_geometry(
     patch_scale = max(patch_scale, 1e-9)
 
     limit = cutoff if np.isfinite(cutoff) else np.inf
-    edge_rows, edge_cols, edge_dists = _chunked_dijkstra_submatrix(
-        graph.undirected, sender_indices, receiver_indices, limit=limit, cast_float32=True,
-    )
+    if precomputed_distances is not None:
+        dist_mat = precomputed_distances.tocsr()
+        if not dist_mat.has_sorted_indices:
+            dist_mat.sort_indices()
+        coo = dist_mat.tocoo()
+        edge_rows = coo.row.astype(np.int32 if len(sender_indices) < 2**31 else np.int64, copy=False)
+        edge_cols = coo.col.astype(np.int32 if len(receiver_indices) < 2**31 else np.int64, copy=False)
+        edge_dists = coo.data.astype(np.float32).astype(np.float64)
+    else:
+        edge_rows, edge_cols, edge_dists = _chunked_dijkstra_submatrix(
+            graph.undirected,
+            sender_indices,
+            receiver_indices,
+            limit=limit,
+            cast_float32=True,
+            n_jobs=n_jobs,
+            sort_row_major=False,
+        )
+        if len(sender_indices) < 2**31:
+            edge_rows = edge_rows.astype(np.int32, copy=False)
+        if len(receiver_indices) < 2**31:
+            edge_cols = edge_cols.astype(np.int32, copy=False)
 
     if edge_dists.size == 0:
         empty_i = np.empty(0, dtype=np.int64)
@@ -851,65 +1003,121 @@ def prepare_b2_geometry(
             edge_to_node=empty_i,
             n_nodes=0,
             node_opportunity=empty_f,
-            adjacency=csr_matrix((0, 0), dtype=float),
+            adjacency=csr_matrix((0, 0), dtype=np.int8),
             smoothing_operator=csr_matrix((0, 0), dtype=float),
             smoothed_opportunity=empty_f,
             accessible_cutoff=cutoff,
+            smoothing_operator_f32=None,
+            dense_inverse=None,
+            bin_indptr=np.zeros(1, dtype=np.int64),
         )
 
     # Distance quantile bins matching reference local_geometry.py.
     cutpoints = np.unique(np.quantile(edge_dists, np.linspace(0.0, 1.0, int(n_distance_bins) + 1)))
     if cutpoints.size < 2:
-        edge_bins = np.zeros(edge_dists.size, dtype=np.int64)
+        edge_bins = np.zeros(edge_dists.size, dtype=np.int16)
         n_bins = 1
     else:
-        edge_bins = np.searchsorted(cutpoints[1:-1], edge_dists, side="right").astype(np.int64)
-        n_bins = int(edge_bins.max()) + 1
+        eb = np.searchsorted(cutpoints[1:-1], edge_dists, side="right")
+        n_bins = int(eb.max()) + 1
+        edge_bins = eb.astype(np.int16 if n_bins < 32767 else np.int32, copy=False)
 
     origin = np.minimum(s_coords.min(axis=0), r_coords.min(axis=0))
     s_bins = np.floor((s_coords - origin) / patch_scale).astype(np.int64)
     r_bins = np.floor((r_coords - origin) / patch_scale).astype(np.int64)
-    raw_keys = np.column_stack((s_bins[edge_rows], r_bins[edge_cols]))
-    node_keys, edge_to_node = np.unique(raw_keys, axis=0, return_inverse=True)
-    n_nodes = node_keys.shape[0]
+    max_bin_coord = int(max(s_bins.max(), r_bins.max()))
+    min_bin_coord = int(min(s_bins.min(), r_bins.min()))
+    if min_bin_coord >= 0 and max_bin_coord < 65536:
+        # 1D uint64 bit-packing preserves exact lexicographic order of (s_x, s_y, r_x, r_y)
+        # while running 10x+ faster and using 4x less RAM than 2D void-struct np.unique.
+        s_pack = (s_bins[:, 0].astype(np.uint64) << np.uint64(48)) | (s_bins[:, 1].astype(np.uint64) << np.uint64(32))
+        r_pack = (r_bins[:, 0].astype(np.uint64) << np.uint64(16)) | r_bins[:, 1].astype(np.uint64)
+        packed = s_pack[edge_rows] | r_pack[edge_cols]
+        uniq_packed, edge_to_node_raw = np.unique(packed, return_inverse=True)
+        del packed
+        node_keys = np.column_stack((
+            (uniq_packed >> np.uint64(48)) & np.uint64(0xFFFF),
+            (uniq_packed >> np.uint64(32)) & np.uint64(0xFFFF),
+            (uniq_packed >> np.uint64(16)) & np.uint64(0xFFFF),
+            uniq_packed & np.uint64(0xFFFF),
+        )).astype(np.int64)
+    else:
+        raw_keys = np.column_stack((s_bins[edge_rows], r_bins[edge_cols]))
+        node_keys, edge_to_node_raw = np.unique(raw_keys, axis=0, return_inverse=True)
+        del raw_keys
+
+    n_nodes = int(node_keys.shape[0])
+    edge_to_node = edge_to_node_raw.astype(np.int32 if n_nodes < 2**31 else np.int64, copy=False)
+    del edge_to_node_raw
     node_opportunity = np.bincount(edge_to_node, minlength=n_nodes).astype(float)
 
-    # 4D Chebyshev-1 adjacency on product-space patch lattice.
-    key_to_id = {tuple(row): idx for idx, row in enumerate(node_keys.tolist())}
-    u_list: List[int] = []
-    v_list: List[int] = []
-    offsets = [
-        (dx, dy, dz, dw)
-        for dx in (-1, 0, 1)
-        for dy in (-1, 0, 1)
-        for dz in (-1, 0, 1)
-        for dw in (-1, 0, 1)
-        if not (dx == 0 and dy == 0 and dz == 0 and dw == 0)
-    ]
-    for nid, (a, b, c, d_) in enumerate(node_keys.tolist()):
-        for dx, dy, dz, dw in offsets:
-            nbr = key_to_id.get((a + dx, b + dy, c + dz, d_ + dw))
-            if nbr is not None and nbr > nid:
-                u_list.append(nid)
-                v_list.append(nbr)
+    # Group edges once by (edge_bins, edge_to_node) so test_b2 gets zero-copy contiguous
+    # bin slices already sorted by node_id (enabling contiguous reduceat on dense bins).
+    if n_nodes < 2**32 and n_bins < 2**31:
+        grp_key = (edge_bins.astype(np.uint64) << np.uint64(32)) | edge_to_node.astype(np.uint64)
+        grp_order = np.argsort(grp_key, kind="quicksort")
+        del grp_key
+    else:
+        grp_order = np.lexsort((edge_to_node, edge_bins))
+    edge_rows = edge_rows[grp_order]
+    edge_cols = edge_cols[grp_order]
+    edge_dists = edge_dists[grp_order]
+    edge_bins = edge_bins[grp_order]
+    edge_to_node = edge_to_node[grp_order]
+    del grp_order
+    bin_counts = np.bincount(edge_bins, minlength=n_bins).astype(np.int64)
+    bin_indptr = np.empty(n_bins + 1, dtype=np.int64)
+    bin_indptr[0] = 0
+    np.cumsum(bin_counts, out=bin_indptr[1:])
 
-    u_arr = np.asarray(u_list, dtype=np.int64)
-    v_arr = np.asarray(v_list, dtype=np.int64)
+    # 4D Chebyshev-1 adjacency on product-space patch lattice via C++ cKDTree (L_inf <= 1).
+    if n_nodes > 1:
+        nbr_pairs = cKDTree(node_keys.astype(np.float64)).query_pairs(r=1.01, p=np.inf, output_type="ndarray")
+        if nbr_pairs.size:
+            id_dtype = np.int32 if n_nodes < 2**31 else np.int64
+            u_arr = nbr_pairs[:, 0].astype(id_dtype, copy=False)
+            v_arr = nbr_pairs[:, 1].astype(id_dtype, copy=False)
+        else:
+            u_arr = np.empty(0, dtype=np.int32)
+            v_arr = np.empty(0, dtype=np.int32)
+    else:
+        u_arr = np.empty(0, dtype=np.int32)
+        v_arr = np.empty(0, dtype=np.int32)
+
+    lam = float(smoothing_lambda)
     if u_arr.size:
         adj_rows = np.concatenate([u_arr, v_arr])
         adj_cols = np.concatenate([v_arr, u_arr])
-        adj = csr_matrix((np.ones(adj_rows.size, dtype=float), (adj_rows, adj_cols)), shape=(n_nodes, n_nodes))
-        deg = np.asarray(adj.sum(axis=1)).ravel()
-        inv_sqrt = np.where(deg > 0, 1.0 / np.sqrt(np.maximum(deg, 1e-30)), 0.0)
-        d_mat = sparse.diags(inv_sqrt)
-        norm_adj = d_mat @ adj @ d_mat
-        lap = sparse.eye(n_nodes, format="csr") - norm_adj
+        adj = csr_matrix((np.ones(adj_rows.size, dtype=np.int8), (adj_rows, adj_cols)), shape=(n_nodes, n_nodes))
+        deg = np.bincount(adj_rows, minlength=n_nodes).astype(np.float64)
+        inv_sqrt = np.where(deg > 0.0, 1.0 / np.sqrt(np.maximum(deg, 1e-30)), 0.0)
+        off_vals = (-lam) * inv_sqrt[adj_rows] * inv_sqrt[adj_cols]
+        diag_idx = np.arange(n_nodes, dtype=adj_rows.dtype)
+        diag_vals = np.full(n_nodes, 1.0 + lam, dtype=np.float64)
+        op_rows = np.concatenate([adj_rows, diag_idx])
+        op_cols = np.concatenate([adj_cols, diag_idx])
+        op_vals = np.concatenate([off_vals, diag_vals])
+        del adj_rows, adj_cols, off_vals, diag_idx, diag_vals
+        smoothing_op = csr_matrix((op_vals, (op_rows, op_cols)), shape=(n_nodes, n_nodes))
+        del op_rows, op_cols, op_vals
     else:
-        adj = csr_matrix((n_nodes, n_nodes), dtype=float)
-        lap = csr_matrix((n_nodes, n_nodes), dtype=float)
+        adj = csr_matrix((n_nodes, n_nodes), dtype=np.int8)
+        smoothing_op = sparse.eye(n_nodes, format="csr", dtype=np.float64)
 
-    smoothing_op = (sparse.eye(n_nodes, format="csr") + float(smoothing_lambda) * lap).tocsr()
-    smoothed_opp = cg_solve(smoothing_op, node_opportunity)
+    smoothing_op.sort_indices()
+    dense_inv: Optional[np.ndarray] = None
+    smoothing_op_f32: Optional[csr_matrix] = None
+    if 0 < n_nodes <= 1500:
+        dense_inv = np.ascontiguousarray(np.linalg.inv(smoothing_op.toarray()), dtype=np.float64)
+        smoothed_opp = dense_inv @ node_opportunity
+    else:
+        # Share CSR indices & indptr with float64 operator so float32 view only allocates data.
+        smoothing_op_f32 = csr_matrix(
+            (smoothing_op.data.astype(np.float32), smoothing_op.indices, smoothing_op.indptr),
+            shape=smoothing_op.shape,
+            copy=False,
+        )
+        smoothed_opp = cg_solve(smoothing_op, node_opportunity)
 
     return ProductGraphGeometry(
         sender_indices=sender_indices,
@@ -924,13 +1132,16 @@ def prepare_b2_geometry(
         patch_scale=patch_scale,
         origin=origin,
         node_keys=node_keys,
-        edge_to_node=edge_to_node.astype(np.int64),
+        edge_to_node=edge_to_node,
         n_nodes=n_nodes,
         node_opportunity=node_opportunity,
-        adjacency=adj.tocsr(),
+        adjacency=adj,
         smoothing_operator=smoothing_op,
         smoothed_opportunity=np.asarray(smoothed_opp, dtype=float),
         accessible_cutoff=cutoff,
+        smoothing_operator_f32=smoothing_op_f32,
+        dense_inverse=dense_inv,
+        bin_indptr=bin_indptr,
     )
 
 
@@ -1084,6 +1295,8 @@ __all__ = [
     "validate_spatial_scale",
     "format_spatial_summary",
     "build_spatial_graph",
+    "cg_solve",
+    "cg_solve_batch",
     "compute_spatial_cost",
     "prepare_b2_geometry",
     "compute_pooled_field",

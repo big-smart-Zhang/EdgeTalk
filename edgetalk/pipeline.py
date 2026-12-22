@@ -476,13 +476,26 @@ class EdgeTalk:
         self._log(f"[EdgeTalk] {prefix}{s_clu} ({s_idx.size:,}) → {r_clu} ({r_idx.size:,})")
 
         t_ot = time.perf_counter()
-        M_sp = compute_spatial_cost(
+        M_sp_raw = compute_spatial_cost(
             self.graph,
             s_idx,
             r_idx,
             dis_thr=self.dis_thr,
-            normalize_globally=True,
+            normalize_globally=False,
+            n_jobs=self.n_jobs,
         )
+        if M_sp_raw.nnz > 0:
+            if self.dis_thr is not None and np.isfinite(float(self.dis_thr)) and float(self.dis_thr) > 0:
+                scale = float(self.dis_thr)
+            else:
+                scale = float(M_sp_raw.data.max())
+            M_sp = (
+                csr_matrix((M_sp_raw.data / scale, M_sp_raw.indices, M_sp_raw.indptr), shape=M_sp_raw.shape, copy=False)
+                if scale > 0
+                else M_sp_raw
+            )
+        else:
+            M_sp = M_sp_raw
         obs_mats, null_masses = solve_joint_ot(
             self.prepared.sender_matrix[s_idx],
             self.prepared.receiver_matrix[r_idx],
@@ -656,6 +669,8 @@ class EdgeTalk:
                 r_idx,
                 dis_thr=self.dis_thr,
                 n_distance_bins=self.b2_distance_bins,
+                precomputed_distances=M_sp_raw,
+                n_jobs=self.n_jobs,
             )
             gate_indices = np.flatnonzero(passed_gate)
             milestones = (

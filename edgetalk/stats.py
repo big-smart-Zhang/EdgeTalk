@@ -14,7 +14,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.stats import norm
 
-from .spatial import ProductGraphGeometry, SpatialGraph, cg_solve
+from .spatial import ProductGraphGeometry, SpatialGraph, cg_solve, cg_solve_batch
 
 
 def bh_fdr(pvalues: Sequence[float] | np.ndarray) -> np.ndarray:
@@ -320,6 +320,39 @@ def evaluate_gate(
     }
 
 
+def _score_smoothed_b2(
+    smoothed: np.ndarray,
+    smoothed_expected: np.ndarray,
+    inv_opportunity: np.ndarray,
+    inv_total_mass: float,
+    adjacency: csr_matrix,
+    *,
+    intensity_quantile: float = 0.80,
+    return_components: bool = True,
+) -> Tuple[float, List[Dict[str, Any]]]:
+    """Threshold smoothed 4D field and extract positive-residual hotspot components."""
+    residual = smoothed - smoothed_expected
+    intensity = smoothed * inv_opportunity
+    thr = float(np.quantile(intensity, intensity_quantile))
+    active_ids = np.flatnonzero((intensity >= thr) & (residual > 0.0))
+    if active_ids.size == 0:
+        return 0.0, []
+
+    n_comp, comp_lab = connected_components(
+        adjacency[active_ids][:, active_ids], directed=False, return_labels=True
+    )
+    scores = np.bincount(comp_lab, weights=residual[active_ids] * inv_total_mass, minlength=n_comp)
+    max_val = float(scores.max())
+    if not return_components:
+        return max_val, []
+    order = np.argsort(-scores, kind="stable")
+    comps = [
+        {"node_ids": active_ids[comp_lab == cid], "statistic": float(scores[cid])}
+        for cid in order
+    ]
+    return max_val, comps
+
+
 def _scan_b2_components(
     node_mass: np.ndarray,
     smoothed_expected: np.ndarray,
@@ -332,56 +365,137 @@ def _scan_b2_components(
     """Smooth node mass on 4D product graph and extract positive-residual hotspot components."""
     if total_mass <= 0.0 or geometry.n_nodes == 0:
         return 0.0, []
-    smoothed = cg_solve(geometry.smoothing_operator, node_mass)
-    residual = smoothed - smoothed_expected
-    intensity = smoothed / np.maximum(geometry.smoothed_opportunity, 1e-14)
-    thr = float(np.quantile(intensity, intensity_quantile))
-    active_ids = np.flatnonzero((intensity >= thr) & (residual > 0.0))
-    if active_ids.size == 0:
-        return 0.0, []
-
-    n_comp, comp_lab = connected_components(
-        geometry.adjacency[active_ids][:, active_ids], directed=False, return_labels=True
-    )
-    scores = np.bincount(comp_lab, weights=residual[active_ids] / total_mass, minlength=n_comp)
-    max_val = float(scores.max())
-    if not return_components:
-        return max_val, []
-    order = np.argsort(-scores, kind="stable")
-    comps = [
-        {"node_ids": active_ids[comp_lab == cid], "statistic": float(scores[cid])}
-        for cid in order
-    ]
-    return max_val, comps
-
-
-_B2_FORK_CTX: Dict[str, Any] = {}
-
-
-def _b2_null_worker(seed_int: int) -> float:
-    ctx = _B2_FORK_CTX
-    rng = np.random.default_rng(seed_int)
-    edge_to_node = ctx["edge_to_node"]
-    selected = []
-    weights = []
-    for pos_pool, w_pos in ctx["bin_data"]:
-        selected.append(rng.choice(pos_pool, size=w_pos.size, replace=False))
-        weights.append(rng.permutation(w_pos))
-    if selected:
-        sel_all = np.concatenate(selected)
-        w_all = np.concatenate(weights)
-        null_node_mass = np.bincount(edge_to_node[sel_all], weights=w_all, minlength=ctx["n_nodes"])
+    if geometry.dense_inverse is not None:
+        smoothed = geometry.dense_inverse @ np.asarray(node_mass, dtype=np.float64)
     else:
-        null_node_mass = np.zeros(ctx["n_nodes"], dtype=np.float64)
-    stat, _ = _scan_b2_components(
-        null_node_mass,
-        ctx["smoothed_expected"],
-        ctx["total_mass"],
-        ctx["geometry"],
-        intensity_quantile=ctx["intensity_quantile"],
-        return_components=False,
+        smoothed = cg_solve(geometry.smoothing_operator, node_mass)
+    inv_opp = 1.0 / np.maximum(geometry.smoothed_opportunity, 1e-14)
+    return _score_smoothed_b2(
+        smoothed,
+        smoothed_expected,
+        inv_opp,
+        1.0 / float(total_mass),
+        geometry.adjacency,
+        intensity_quantile=intensity_quantile,
+        return_components=return_components,
     )
-    return stat
+
+
+def _prepare_b2_bin_specs(
+    geometry: ProductGraphGeometry,
+    edge_weights: np.ndarray,
+) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+    """Pre-group per-bin sampling plans into sparse-choice and dense-contiguous-reduceat branches."""
+    sparse_bins: List[Tuple[np.ndarray, np.ndarray]] = []
+    dense_bins: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    has_indptr = geometry.bin_indptr is not None and len(geometry.bin_indptr) == geometry.n_bins + 1
+
+    for b in range(geometry.n_bins):
+        if has_indptr:
+            s0 = int(geometry.bin_indptr[b])
+            s1 = int(geometry.bin_indptr[b + 1])
+            n_bin = s1 - s0
+            if n_bin == 0:
+                continue
+            w_in_bin = edge_weights[s0:s1]
+            nz = w_in_bin > 0.0
+            k = int(np.count_nonzero(nz))
+            if k == 0:
+                continue
+            npool = geometry.edge_to_node[s0:s1]
+            if k > int(0.35 * n_bin):
+                change = np.empty(n_bin, dtype=bool)
+                change[0] = True
+                change[1:] = npool[1:] != npool[:-1]
+                starts = np.flatnonzero(change)
+                uniq_nodes = npool[starts]
+                dense_bins.append((uniq_nodes, starts, w_in_bin.copy()))
+            else:
+                sparse_bins.append((npool, w_in_bin[nz].copy()))
+        else:
+            pos_in_bin = np.flatnonzero(geometry.edge_bins == b)
+            n_bin = int(pos_in_bin.size)
+            if n_bin == 0:
+                continue
+            w_in_bin = edge_weights[pos_in_bin]
+            nz = w_in_bin > 0.0
+            k = int(np.count_nonzero(nz))
+            if k == 0:
+                continue
+            npool = geometry.edge_to_node[pos_in_bin]
+            if k > int(0.35 * n_bin):
+                order = np.argsort(npool, kind="quicksort")
+                npool_s = npool[order]
+                change = np.empty(n_bin, dtype=bool)
+                change[0] = True
+                change[1:] = npool_s[1:] != npool_s[:-1]
+                starts = np.flatnonzero(change)
+                uniq_nodes = npool_s[starts]
+                dense_bins.append((uniq_nodes, starts, w_in_bin[order].copy()))
+            else:
+                sparse_bins.append((npool, w_in_bin[nz].copy()))
+    return sparse_bins, dense_bins
+
+
+_B2_BATCH_CTX: Dict[str, Any] = {}
+
+
+def _b2_batch_worker(batch_seeds: List[int]) -> np.ndarray:
+    """Evaluate one batch of B2 null permutations using adaptive sampling + batched CG."""
+    ctx = _B2_BATCH_CTX
+    n_nodes = ctx["n_nodes"]
+    dense_bins = ctx["dense_bins"]
+    sparse_bins = ctx["sparse_bins"]
+    b_len = len(batch_seeds)
+    rhs_batch = np.zeros((n_nodes, b_len), dtype=np.float64)
+    for col_i, s_int in enumerate(batch_seeds):
+        rng = np.random.default_rng(s_int)
+        col = np.zeros(n_nodes, dtype=np.float64)
+        if dense_bins:
+            for uniq_nodes, starts, w_full in dense_bins:
+                w_perm = rng.permutation(w_full)
+                col[uniq_nodes] += np.add.reduceat(w_perm, starts)
+        if sparse_bins:
+            sel_nodes: List[np.ndarray] = []
+            sel_weights: List[np.ndarray] = []
+            for npool, w_pos in sparse_bins:
+                idx = rng.choice(npool.size, size=w_pos.size, replace=False)
+                sel_nodes.append(npool[idx])
+                sel_weights.append(w_pos)
+            all_nodes = sel_nodes[0] if len(sel_nodes) == 1 else np.concatenate(sel_nodes)
+            all_w = sel_weights[0] if len(sel_weights) == 1 else np.concatenate(sel_weights)
+            if dense_bins:
+                col += np.bincount(all_nodes, weights=all_w, minlength=n_nodes)
+            else:
+                col = np.bincount(all_nodes, weights=all_w, minlength=n_nodes)
+        rhs_batch[:, col_i] = col
+
+    geom = ctx["geometry"]
+    smoothed_batch = cg_solve_batch(
+        geom.smoothing_operator,
+        rhs_batch,
+        operator_f32=geom.smoothing_operator_f32,
+        dense_inverse=geom.dense_inverse,
+    )
+    del rhs_batch
+    smoothed_expected = ctx["smoothed_expected"]
+    inv_opp = ctx["inv_opp"]
+    inv_total_mass = ctx["inv_total_mass"]
+    intensity_quantile = ctx["intensity_quantile"]
+    adjacency = geom.adjacency
+    out = np.empty(b_len, dtype=np.float64)
+    for col_i in range(b_len):
+        stat, _ = _score_smoothed_b2(
+            smoothed_batch[:, col_i],
+            smoothed_expected,
+            inv_opp,
+            inv_total_mass,
+            adjacency,
+            intensity_quantile=intensity_quantile,
+            return_components=False,
+        )
+        out[col_i] = stat
+    return out
 
 
 def test_b2(
@@ -412,54 +526,74 @@ def test_b2(
     expected_node = np.bincount(
         geometry.edge_to_node, weights=bin_mean[geometry.edge_bins], minlength=geometry.n_nodes
     )
-    smoothed_expected = cg_solve(geometry.smoothing_operator, expected_node)
-
     obs_node_mass = np.bincount(geometry.edge_to_node, weights=edge_weights, minlength=geometry.n_nodes)
-    obs_max, raw_comps = _scan_b2_components(
-        obs_node_mass, smoothed_expected, total_mass, geometry, intensity_quantile=intensity_quantile
+    # Solve expected + observed simultaneously.
+    init_sol = cg_solve_batch(
+        geometry.smoothing_operator,
+        np.column_stack((expected_node, obs_node_mass)),
+        operator_f32=geometry.smoothing_operator_f32,
+        dense_inverse=geometry.dense_inverse,
+    )
+    smoothed_expected = init_sol[:, 0]
+    inv_opp = 1.0 / np.maximum(geometry.smoothed_opportunity, 1e-14)
+    inv_total_mass = 1.0 / total_mass
+    obs_max, raw_comps = _score_smoothed_b2(
+        init_sol[:, 1],
+        smoothed_expected,
+        inv_opp,
+        inv_total_mass,
+        geometry.adjacency,
+        intensity_quantile=intensity_quantile,
+        return_components=True,
     )
 
-    # Pre-group accessible edges by distance bin and positive weights for stratified null.
-    bin_positions: List[np.ndarray] = []
-    bin_pos_weights: List[np.ndarray] = []
-    for b in range(geometry.n_bins):
-        pos_in_bin = np.flatnonzero(geometry.edge_bins == b)
-        w_in_bin = edge_weights[pos_in_bin]
-        nz = w_in_bin > 0.0
-        if np.any(nz):
-            bin_positions.append(pos_in_bin)
-            bin_pos_weights.append(w_in_bin[nz])
+    sparse_bins, dense_bins = _prepare_b2_bin_specs(geometry, edge_weights)
+    n_null_int = int(n_null)
+    child_seeds = [int(s.generate_state(1)[0]) for s in np.random.SeedSequence(int(seed)).spawn(n_null_int)]
 
-    child_seeds = [int(s.generate_state(1)[0]) for s in np.random.SeedSequence(int(seed)).spawn(int(n_null))]
+    # Deterministic batch size depending only on n_nodes (guarantees identical results across n_jobs).
+    n_nodes = int(geometry.n_nodes)
+    if geometry.dense_inverse is not None:
+        batch_size = min(max(n_null_int, 1), 256)
+    else:
+        batch_size = max(16, min(64, int(16_000_000 // max(n_nodes, 1))))
+    seed_batches = [child_seeds[i : i + batch_size] for i in range(0, n_null_int, batch_size)]
 
-    _B2_FORK_CTX.clear()
-    _B2_FORK_CTX.update({
-        "n_nodes": geometry.n_nodes,
-        "edge_to_node": geometry.edge_to_node,
-        "bin_data": list(zip(bin_positions, bin_pos_weights)),
-        "smoothed_expected": smoothed_expected,
-        "total_mass": total_mass,
+    _B2_BATCH_CTX.clear()
+    _B2_BATCH_CTX.update({
+        "n_nodes": n_nodes,
+        "sparse_bins": sparse_bins,
+        "dense_bins": dense_bins,
         "geometry": geometry,
+        "smoothed_expected": smoothed_expected,
+        "inv_opp": inv_opp,
+        "inv_total_mass": inv_total_mass,
         "intensity_quantile": intensity_quantile,
     })
 
-    if int(n_jobs) <= 1 or int(n_null) <= 1:
-        null_stats = np.asarray([_b2_null_worker(s) for s in child_seeds], dtype=np.float64)
+    if not seed_batches:
+        null_stats = np.empty(0, dtype=np.float64)
+    elif int(n_jobs) <= 1 or len(seed_batches) == 1:
+        null_stats = np.concatenate([_b2_batch_worker(sb) for sb in seed_batches])
     else:
+        # Coarse-batch fork pool eliminates both GIL contention (sampling / CSR slicing / quantile)
+        # and the 999-message per-null IPC overhead, while sharing read-only geometry via OS COW.
+        n_workers = min(int(n_jobs), len(seed_batches))
         try:
             mp_ctx = get_context("fork")
-            with ProcessPoolExecutor(max_workers=int(n_jobs), mp_context=mp_ctx) as pool:
-                null_stats = np.asarray(list(pool.map(_b2_null_worker, child_seeds)), dtype=np.float64)
-        except ValueError:
-            with ThreadPoolExecutor(max_workers=int(n_jobs)) as pool:
-                null_stats = np.asarray(list(pool.map(_b2_null_worker, child_seeds)), dtype=np.float64)
+            with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_ctx) as pool:
+                null_stats = np.concatenate(list(pool.map(_b2_batch_worker, seed_batches)))
+        except (ValueError, RuntimeError):
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                null_stats = np.concatenate(list(pool.map(_b2_batch_worker, seed_batches)))
+    _B2_BATCH_CTX.clear()
 
-    global_p = float((1 + np.count_nonzero(null_stats >= obs_max)) / (int(n_null) + 1))
+    global_p = float((1 + np.count_nonzero(null_stats >= obs_max)) / (n_null_int + 1))
 
     # Filter significant local hotspot components (preserving original 1-based scan_rank).
     sig_components: List[Dict[str, Any]] = []
     for scan_rank, comp in enumerate(raw_comps, start=1):
-        p_comp = float((1 + np.count_nonzero(null_stats >= comp["statistic"])) / (int(n_null) + 1))
+        p_comp = float((1 + np.count_nonzero(null_stats >= comp["statistic"])) / (n_null_int + 1))
         if p_comp > float(p_cutoff):
             continue
         node_set = np.zeros(geometry.n_nodes, dtype=bool)

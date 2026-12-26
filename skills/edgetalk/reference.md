@@ -12,7 +12,7 @@ All three modalities (`lr`, `metabolite`, `mirna`) execute the same core stages:
    - `mirna`: linear integer RNA counts in `adata.X` (no `normalize_total`/`log1p`); dual-direction targets (both `positive` and `negative` in species `miRTalkDB`) are removed globally before matching; slash-collapsed mature names expand without duplicating sender mass; targets require `>= 10%` detection among `library_size > 0` spots; positive targets use `C / library_size` and negative targets use within-cluster (or slice) shortfall with NB/Poisson zero-only lower-tail screening (`p <= 0.05`); full-slice positive-entry `Q95` scaling is applied to sender and combined receiver matrices.
 3. **Joint Competitive OT & BTES (`edgetalk/ot.py`)**: Bipartite connected-component L1-penalized unbalanced Sinkhorn OT (`eps_p=0.1`, `penalty_coef=0.1`, `tol=1e-5`, `max_iter=10000`) compared against accessible-band uniform null OT. `BTES = log2(observed_mass / null_mass)`. Sparse CSR transport matrices are saved for every pair with `BTES > 0`.
 4. **Support Test & Dual-End OT-Neff (`edgetalk/stats.py`)**: Distance-stratified Monte Carlo sampling (20 quantile bins) over global direct edges evaluates `BTES > 0` pairs (grouped by `regulation` for `mirna`), reporting both raw `support_p_mc` and BH-adjusted `support_p_bh`. Dual-end Kish effective sample size requires `sender_neff > max(10, 0.001 * n_sender)` and `receiver_neff > max(10, 0.001 * n_receiver)`.
-5. **Shared B2 Local Hotspot Scan (`edgetalk/stats.py`)**: Gate-passing pairs are projected onto a 4D Chebyshev-1 product-space patch lattice (`patch_scale = min(4 * median_edge, dis_thr / 2)`), smoothed with `(I + 10 * L_norm)^-1`, thresholded at intensity quantile `0.80` with positive distance-bin residual, and tested against 999 distance-stratified edge-weight permutations. Components with `pvalue <= 0.05`, `n_sender >= 3`, and `n_receiver >= 3` are retained.
+5. **Shared B2 Local Hotspot Scan (`edgetalk/stats.py`)**: Gate-passing pairs are projected onto a 4D Chebyshev-1 product-space patch lattice (`patch_scale = min(4 * median_edge, dis_thr / 2)`), smoothed with `(I + 10 * L_norm)^-1`, thresholded at intensity quantile `0.80` with positive distance-bin residual, and tested against 999 distance-stratified edge-weight permutations. Local hotspots with `pvalue <= 0.05`, `n_sender >= 3`, and `n_receiver >= 3` are retained.
 
 ## Default Modality Parameters
 
@@ -42,7 +42,7 @@ All three modalities (`lr`, `metabolite`, `mirna`) execute the same core stages:
       b2/
         <sender_feature>__<receiver_feature>/
           complete.json
-          component_01.npz
+          hotspot_01.npz
 ```
 
 ## CLI Subcommands
@@ -51,18 +51,18 @@ All three modalities (`lr`, `metabolite`, `mirna`) execute the same core stages:
 - `edgetalk run`: Execute core OT + support + Neff + B2 across specified or all off-diagonal directions (`--skip-b2`, `--spatial-unit`, `--um-per-pixel`, `--quiet`).
 - `edgetalk deg`: Run local B2 hotspot vs non-hotspot DEG (`--control-feature` optional, `--log1p-input auto|true|false` — under `auto`, raw integer counts from `metabolite`/`mirna` are library-size normalized to linear CP10K with `pseudocount=0.01` and never `expm1`-inverted) and optional volcano PDF.
 - `edgetalk distance`: Compute multi-sample binned single-gene expression vs boundary distance and optional line PDF.
-- `edgetalk plot`: Render `hotspot`, `feature`, `celltypes`, `bars`, or `chord` PDFs from a saved run (supports `--sigma-um`, `--grid-um`, `--min-local-density`, `--boundary`, `--component-color`, `--component-top-n`).
+- `edgetalk plot`: Render `hotspot`, `feature`, `celltypes`, `bars`, or `chord` PDFs from a saved run (supports `--sigma-um`, `--grid-um`, `--min-local-density`, `--boundary`, `--hotspot-color`, `--hotspot-top-n`).
 - `edgetalk info`: Print installed version and supported modalities/species.
 
 ## Visualization Functions (`edgetalk/plotting.py`)
 
 | Function | Purpose & Default Style |
 |---|---|
-| `plot_lr_hotspot` / `plot_communication_hotspot` | Pooled-density Gaussian OT hotspot (`RdYlGn_r`, `PowerNorm(0.58)`, `sigma_um=20`, `grid_um=10`, `min_local_density=0.02`, dashed B2 component contours with halo, optional two-region boundary with halo) |
-| `plot_module_hotspot` | Signed diverging Gaussian module score map (`RdBu_r`, `TwoSlopeNorm(vcenter=0)`, exact same B2 component contours & boundary as `plot_lr_hotspot`) |
-| `plot_gene_hotspot` | Nonnegative Gaussian single-gene expression map (`RdYlGn_r`, `PowerNorm(0.58)`) |
-| `plot_cluster_interface` / `plot_interface_celltypes` | Spatial cell-type scatter (prioritizing `adata.uns[f"{color_key}_colors"]`) overlaid with exact same two-region boundary & B2 contours |
-| `plot_cell_feature_spatial` | Unsmoothed single-cell feature/expression scatter with zero-cell grey background, positive-cell color scale, optional boundary & B2 contours |
+| `plot_lr_hotspot` / `plot_communication_hotspot` | Pooled-density Gaussian OT hotspot (`RdYlGn_r`, `PowerNorm(0.58)`, `sigma_um=20`, `grid_um=10`, `min_local_density=0.02`, dashed B2 hotspot contours with halo, optional two-region boundary with halo) |
+| `plot_module_spatial` | Signed diverging Gaussian module score spatial map (`RdBu_r`, `TwoSlopeNorm(vcenter=0)`, exact same B2 hotspot contours & boundary as `plot_lr_hotspot`) |
+| `plot_gene_spatial` / `plot_feature_spatial` | Nonnegative Gaussian single-gene expression spatial map (`RdYlGn_r`, `PowerNorm(0.58)`) and unified gene/module dispatcher |
+| `plot_cluster_interface` / `plot_interface_celltypes` | Spatial cell-type scatter (prioritizing `adata.uns[f"{color_key}_colors"]`) overlaid with exact same two-region boundary & B2 hotspot contours |
+| `plot_cell_feature_spatial` | Unsmoothed single-cell feature/expression scatter with zero-cell grey background, positive-cell color scale, optional boundary & B2 hotspot contours |
 | `plot_communication_chord` | Circular cell-type network (`arc3` smooth curved arcs or arrowheads, `adata.uns` colors, bottom line-width legend) |
 | `plot_direction_summary_bars` | Single/multi-sample grouped direction count bar chart with bar labels |
 | `plot_group_ci_bars` | Paired mean ± 95% CI bars with bracketed P-value annotations (`compare_hotspot_groups`) |

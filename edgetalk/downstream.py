@@ -76,7 +76,7 @@ def compute_hotspot_deg(
     receiver_feature: str,
     *,
     role: str = "receiver",
-    component_ranks: Optional[Sequence[int]] = None,
+    hotspot_ranks: Optional[Sequence[int]] = None,
     control_feature: Optional[str] = None,
     layer: Optional[str] = None,
     method: str = "mannwhitneyu",
@@ -93,8 +93,8 @@ def compute_hotspot_deg(
     ----------
     role : {'receiver', 'sender'}
         Compare hotspot vs non-hotspot cells within the receiver or sender cluster.
-    component_ranks : sequence of int, optional
-        Specific B2 `scan_rank` components to include; defaults to all significant components.
+    hotspot_ranks : sequence of int, optional
+        Specific B2 `scan_rank` hotspots to include; defaults to all significant hotspots.
     control_feature : str, optional
         If provided (e.g., sensor/receptor gene `'TRPM2'`), restrict both hotspot and
         non-hotspot groups to cells with strictly positive expression of `control_feature`
@@ -114,21 +114,21 @@ def compute_hotspot_deg(
         raise ValueError("method must be 'mannwhitneyu' or 'welch_t'.")
 
     b2 = direction_result.b2_results.get((str(sender_feature), str(receiver_feature)))
-    if not b2 or not b2.get("components"):
-        raise ValueError(f"No significant B2 components found for ({sender_feature}, {receiver_feature}).")
+    if not b2 or not b2.get("hotspots"):
+        raise ValueError(f"No significant B2 hotspots found for ({sender_feature}, {receiver_feature}).")
 
-    comps = b2["components"]
-    if component_ranks is not None:
-        wanted = set(int(r) for r in component_ranks)
-        comps = [c for c in comps if int(c["scan_rank"]) in wanted]
-    if not comps:
-        raise ValueError("No B2 components matched component_ranks.")
+    hotspots = b2["hotspots"]
+    if hotspot_ranks is not None:
+        wanted = set(int(r) for r in hotspot_ranks)
+        hotspots = [h for h in hotspots if int(h["scan_rank"]) in wanted]
+    if not hotspots:
+        raise ValueError("No B2 hotspots matched hotspot_ranks.")
 
     key = "receiver_obs_indices" if role == "receiver" else "sender_obs_indices"
     all_cluster_idx = (
         direction_result.receiver_obs_indices if role == "receiver" else direction_result.sender_obs_indices
     )
-    hotspot_idx = np.unique(np.concatenate([np.asarray(c[key], dtype=np.int64) for c in comps]))
+    hotspot_idx = np.unique(np.concatenate([np.asarray(h[key], dtype=np.int64) for h in hotspots]))
     hotspot_set = set(hotspot_idx.tolist())
     non_hotspot_idx = np.asarray([i for i in all_cluster_idx.tolist() if i not in hotspot_set], dtype=np.int64)
 

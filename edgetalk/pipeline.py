@@ -97,12 +97,12 @@ class RunResult:
     def get_transport(self, sender_cluster: str, receiver_cluster: str, sender_feature: str, receiver_feature: str) -> csr_matrix:
         return self.get_direction(sender_cluster, receiver_cluster).transport_matrices[(str(sender_feature), str(receiver_feature))]
 
-    def get_b2_components(self, sender_cluster: str, receiver_cluster: str, sender_feature: str, receiver_feature: str) -> List[Dict[str, Any]]:
+    def get_b2_hotspots(self, sender_cluster: str, receiver_cluster: str, sender_feature: str, receiver_feature: str) -> List[Dict[str, Any]]:
         b2 = self.get_direction(sender_cluster, receiver_cluster).b2_results.get((str(sender_feature), str(receiver_feature)))
-        return [] if b2 is None else list(b2.get("components", []))
+        return [] if b2 is None else list(b2.get("hotspots", []))
 
     def save(self, output_dir: str | Path) -> Path:
-        """Persist summary CSV, BTES>0 transport matrices (.npz), and B2 local components."""
+        """Persist summary CSV, BTES>0 transport matrices (.npz), and B2 local hotspots."""
         root = Path(output_dir)
         root.mkdir(parents=True, exist_ok=True)
         self.summary.to_csv(root / "summary.csv", index=False)
@@ -141,30 +141,30 @@ class RunResult:
                 p_slug = f"{_safe_name(sf)}__{_safe_name(rf)}"
                 p_dir = b_dir / p_slug
                 p_dir.mkdir(parents=True, exist_ok=True)
-                comp_meta = []
-                for comp in b2.get("components", []):
-                    c_file = f"component_{comp['scan_rank']:02d}.npz"
+                hotspot_meta = []
+                for hot in b2.get("hotspots", []):
+                    h_file = f"hotspot_{hot['scan_rank']:02d}.npz"
                     np.savez_compressed(
-                        p_dir / c_file,
-                        node_ids=comp["node_ids"],
-                        sender_local_indices=comp["sender_local_indices"],
-                        receiver_local_indices=comp["receiver_local_indices"],
-                        sender_obs_indices=comp["sender_obs_indices"],
-                        receiver_obs_indices=comp["receiver_obs_indices"],
-                        edge_sender_local=comp["edge_sender_local"],
-                        edge_receiver_local=comp["edge_receiver_local"],
-                        edge_weights=comp["edge_weights"],
+                        p_dir / h_file,
+                        node_ids=hot["node_ids"],
+                        sender_local_indices=hot["sender_local_indices"],
+                        receiver_local_indices=hot["receiver_local_indices"],
+                        sender_obs_indices=hot["sender_obs_indices"],
+                        receiver_obs_indices=hot["receiver_obs_indices"],
+                        edge_sender_local=hot["edge_sender_local"],
+                        edge_receiver_local=hot["edge_receiver_local"],
+                        edge_weights=hot["edge_weights"],
                     )
-                    comp_meta.append({
-                        "scan_rank": int(comp["scan_rank"]),
-                        "statistic": float(comp["statistic"]),
-                        "pvalue": float(comp["pvalue"]),
-                        "n_nodes": int(comp["n_nodes"]),
-                        "n_sender": int(comp["n_sender"]),
-                        "n_receiver": int(comp["n_receiver"]),
-                        "total_mass": float(comp["total_mass"]),
-                        "mass_fraction": float(comp["mass_fraction"]),
-                        "file": c_file,
+                    hotspot_meta.append({
+                        "scan_rank": int(hot["scan_rank"]),
+                        "statistic": float(hot["statistic"]),
+                        "pvalue": float(hot["pvalue"]),
+                        "n_nodes": int(hot["n_nodes"]),
+                        "n_sender": int(hot["n_sender"]),
+                        "n_receiver": int(hot["n_receiver"]),
+                        "total_mass": float(hot["total_mass"]),
+                        "mass_fraction": float(hot["mass_fraction"]),
+                        "file": h_file,
                     })
                 meta_json = {
                     "sender_feature": sf,
@@ -172,8 +172,8 @@ class RunResult:
                     "global_pvalue": None if not np.isfinite(b2["global_pvalue"]) else float(b2["global_pvalue"]),
                     "observed_max_statistic": float(b2["observed_max_statistic"]),
                     "significant": bool(b2["significant"]),
-                    "n_components": int(b2["n_components"]),
-                    "components": comp_meta,
+                    "n_hotspots": int(b2["n_hotspots"]),
+                    "hotspots": hotspot_meta,
                 }
                 (p_dir / "complete.json").write_text(json.dumps(meta_json, indent=2) + "\n")
                 b2_index[f"{sf}::{rf}"] = p_slug
@@ -214,19 +214,19 @@ class RunResult:
                 sf, rf = key.split("::", 1)
                 p_dir = d_dir / "b2" / p_slug
                 meta = json.loads((p_dir / "complete.json").read_text())
-                comps = []
-                for cm in meta.get("components", []):
-                    arrs = np.load(p_dir / cm["file"])
-                    c_dict = {k: v for k, v in cm.items() if k != "file"}
+                hotspots = []
+                for hm in meta.get("hotspots", []):
+                    arrs = np.load(p_dir / hm["file"])
+                    h_dict = {k: v for k, v in hm.items() if k != "file"}
                     for ak in arrs.files:
-                        c_dict[ak] = arrs[ak]
-                    comps.append(c_dict)
+                        h_dict[ak] = arrs[ak]
+                    hotspots.append(h_dict)
                 b2_res[(sf, rf)] = {
                     "global_pvalue": float("nan") if meta["global_pvalue"] is None else float(meta["global_pvalue"]),
                     "observed_max_statistic": float(meta["observed_max_statistic"]),
                     "significant": bool(meta["significant"]),
-                    "n_components": int(meta["n_components"]),
-                    "components": comps,
+                    "n_hotspots": int(meta["n_hotspots"]),
+                    "hotspots": hotspots,
                 }
             directions[(entry["sender_cluster"], entry["receiver_cluster"])] = DirectionResult(
                 sender_cluster=entry["sender_cluster"],
@@ -656,7 +656,7 @@ class EdgeTalk:
         local_p = np.full(len(df), np.nan, dtype=float)
         local_stat = np.full(len(df), np.nan, dtype=float)
         local_sig = np.array([False] * len(df), dtype=bool)
-        local_ncomp = np.zeros(len(df), dtype=np.int64)
+        local_nhot = np.zeros(len(df), dtype=np.int64)
         local_status = np.array(["not_tested"] * len(df), dtype=object)
         b2_results: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
@@ -693,16 +693,16 @@ class EdgeTalk:
                 local_p[idx] = b2["global_pvalue"]
                 local_stat[idx] = b2["observed_max_statistic"]
                 local_sig[idx] = bool(b2["significant"])
-                local_ncomp[idx] = int(b2["n_components"])
+                local_nhot[idx] = int(b2["n_hotspots"])
                 local_status[idx] = "tested"
                 b2_results[(sf, rf)] = b2
                 if done_i in milestones and done_i < n_gate:
                     self._log(f"  [4/4] B2 scan progress: {done_i}/{n_gate} pairs [{time.perf_counter() - t_b2:.1f}s]")
             n_loc = int(np.count_nonzero(local_sig))
-            n_comp = int(local_ncomp.sum())
+            n_hot = int(local_nhot.sum())
             self._log(
                 f"  [4/4] B2 local scan ({n_gate:,} pairs, {self.b2_n_null} nulls) "
-                f"... {n_loc:,} local-significant ({n_comp:,} components) [{time.perf_counter() - t_b2:.1f}s]"
+                f"... {n_loc:,} local-significant ({n_hot:,} hotspots) [{time.perf_counter() - t_b2:.1f}s]"
             )
         elif not self.run_b2:
             self._log("  [4/4] B2 local scan skipped (run_b2=False)")
@@ -712,7 +712,7 @@ class EdgeTalk:
         df["local_pvalue"] = local_p
         df["observed_max_statistic"] = local_stat
         df["local_significant"] = local_sig
-        df["n_local_components"] = local_ncomp
+        df["n_local_hotspots"] = local_nhot
         df["local_status"] = local_status
 
         return DirectionResult(

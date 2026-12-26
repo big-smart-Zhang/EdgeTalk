@@ -111,7 +111,7 @@ edgetalk inspect --h5ad tissue.h5ad --modality lr --cluster-key cell_type --n-jo
 
 **miRNA–target**
 
-> Check that the cell IDs in muscle_counts.h5ad match mature_counts.tsv.gz. Run mouse miRNA–target analysis from Myofiber to Injury region using the cluster column and measured mature miRNAs. Save to results/muscle. Summarize the pairs passing the filters and list the localized components separately.
+> Check that the cell IDs in muscle_counts.h5ad match mature_counts.tsv.gz. Run mouse miRNA–target analysis from Myofiber to Injury region using the cluster column and measured mature miRNAs. Save to results/muscle. Summarize the pairs passing the filters and list the localized hotspots separately.
 
 <details>
 <summary>Equivalent inference commands for your own files</summary>
@@ -138,9 +138,9 @@ Start with **`summary.csv`**. Each row represents one molecular pair in one dire
 |---|---|
 | Is transport enriched relative to the spatial null? | `BTES > 0` indicates enrichment. This alone does not establish significance. |
 | Does the pair pass the screening criteria? | `passed_gate` combines positive BTES, direct-edge support and effective cell counts at both ends. Review `support_p_mc`, `support_p_bh`, `sender_neff` and `receiver_neff`. |
-| Is there a significant local hotspot? | Check `local_status`, `local_pvalue` and `local_significant`. One pair can have several components, counted by `n_local_components`. |
+| Is there a significant local hotspot? | Check `local_status`, `local_pvalue` and `local_significant`. One pair can have several local hotspots, counted by `n_local_hotspots`. |
 
-The default screening rule uses BH-adjusted support. A pair can pass screening without a significant local component. Zero passing pairs is a valid outcome.
+The default screening rule uses BH-adjusted support. A pair can pass screening without a significant local hotspot. Zero passing pairs is a valid outcome.
 
 **`manifest.json`** records input choices, spatial scaling and analysis parameters. Keep the entire output folder to reload spatial results. The `directions/` subfolders contain sparse transport matrices for positive BTES pairs and local test results for pairs that reached B2.
 
@@ -176,7 +176,7 @@ result = model.run(
 
 ## Methods and interpretation
 
-EdgeTalk compares observed and background transport using a shared spatial graph. It tests direct-edge support, checks that enough cells contribute on both sides and scans passing pairs for localized components. These results support hypotheses about spatial communication. Establishing binding or causality requires independent evidence.
+EdgeTalk compares observed and background transport using a shared spatial graph. It tests direct-edge support, checks that enough cells contribute on both sides and scans passing pairs for localized hotspots. These results support hypotheses about spatial communication. Establishing binding or causality requires independent evidence.
 
 See the [technical reference](skills/edgetalk/reference.md) for the statistical workflow, default parameters and output layout. The [Agent Skill](skills/edgetalk/SKILL.md) includes examples for plotting, module scores, hotspot differential expression and expression profiles by distance.
 

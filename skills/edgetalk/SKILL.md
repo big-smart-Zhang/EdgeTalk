@@ -1,6 +1,6 @@
 ---
 name: edgetalk
-description: Run unified spatial boundary cell-cell communication analysis with EdgeTalk across ligand-receptor (LR), metabolite-sensor (M-S), and miRNA-target modalities, including pre-flight inspection, BTES, distance-stratified direct-edge support (raw and BH), dual-end OT-Neff, B2 local hotspots/components, hotspot DEG, boundary-distance gene profiles, and publication PDF plots. Use when analyzing spatial transcriptomics boundary signaling, CellTalkDB/MEBOCOST/miRTalkDB communication, spatial hotspot maps, cell-type chord networks, or Chinese requests like 边界通讯分析、空间细胞通讯、配体受体通讯、代谢物传感器通讯、miRNA通讯、局部热点分析、边界距离表达变化.
+description: Run unified spatial boundary cell-cell communication analysis with EdgeTalk across ligand-receptor (LR), metabolite-sensor (M-S), and miRNA-target modalities, including pre-flight inspection, BTES, distance-stratified direct-edge support (raw and BH), dual-end OT-Neff, B2 local hotspots, hotspot DEG, boundary-distance gene profiles, and publication PDF plots. Use when analyzing spatial transcriptomics boundary signaling, CellTalkDB/MEBOCOST/miRTalkDB communication, spatial hotspot maps, cell-type chord networks, or Chinese requests like 边界通讯分析、空间细胞通讯、配体受体通讯、代谢物传感器通讯、miRNA通讯、局部热点分析、边界距离表达变化.
 ---
 
 # EdgeTalk Spatial Boundary Communication Workflow
@@ -92,12 +92,12 @@ For large multi-direction batch runs, save each direction into its own directory
 ## 3. Summarize Outputs & Diagnose Zero-Hit Directions
 
 Verify that `output_dir/` contains:
-- `summary.csv`: `observed_transport_mass`, `null_transport_mass`, `BTES`, `support_p_mc` (raw), `support_p_bh` (BH-adjusted), `support_p_decision`, `sender_neff`, `receiver_neff`, `passed_gate`, `local_pvalue`, `observed_max_statistic`, `local_significant`, `n_local_components`.
+- `summary.csv`: `observed_transport_mass`, `null_transport_mass`, `BTES`, `support_p_mc` (raw), `support_p_bh` (BH-adjusted), `support_p_decision`, `sender_neff`, `receiver_neff`, `passed_gate`, `local_pvalue`, `observed_max_statistic`, `local_significant`, `n_local_hotspots`.
 - `directions/<sender>__to__<receiver>/transport/*.npz`: sparse CSR transport matrices for **every `BTES > 0` pair**.
-- `directions/<sender>__to__<receiver>/b2/<pair>/complete.json` and `component_XX.npz`: B2 local hotspot components (`sender_obs_indices`, `receiver_obs_indices`, `node_ids`, `edge_weights`, `statistic`, `pvalue`).
+- `directions/<sender>__to__<receiver>/b2/<pair>/complete.json` and `hotspot_XX.npz`: B2 local hotspots (`sender_obs_indices`, `receiver_obs_indices`, `node_ids`, `edge_weights`, `statistic`, `pvalue`).
 
 **Always report a human-readable summary after inference:**
-1. Present a concise ranked Top-hits table (sorted by `local_significant`, `passed_gate`, `BTES`) showing `direction`, `sender_feature–receiver_feature`, `BTES`, `support_p_mc`, `support_p_bh`, `sender_neff`, `receiver_neff`, `local_pvalue`, and `n_local_components`.
+1. Present a concise ranked Top-hits table (sorted by `local_significant`, `passed_gate`, `BTES`) showing `direction`, `sender_feature–receiver_feature`, `BTES`, `support_p_mc`, `support_p_bh`, `sender_neff`, `receiver_neff`, `local_pvalue`, and `n_local_hotspots`.
 2. **If a direction has 0 gate-passing pairs**, explicitly diagnose the bottleneck stage instead of only saying "no significant pairs":
    - `0 active pairs` / `not_testable_no_direct_edges` → clusters lack direct kNN boundary edges or `dis_thr` is too small;
    - `0 BTES > 0` → observed boundary transport does not exceed uniform accessible-band null;
@@ -117,35 +117,35 @@ Default smoothing parameters match high-resolution single-cell Xenium / Stereo-s
 | Medium-density single-cell / Visium HD 16 µm | `16–30 µm` | `30.0–50.0` | `15.0–18.0` | `0.02` | `30.0–35.0` / `80.0–100.0` |
 | Spot-level Visium / Slide-seq / sparse tissue (e.g. SKM) | `55–100 µm` | `85.0–120.0` | `18.0–25.0` | `0.01–0.02` | `60.0–85.0` / `150.0–200.0` |
 
-Always keep **identical** `grid_um`, `boundary_sigma_um`, `boundary_max_gap_um`, and `component_table` across communication hotspots, module/gene hotspots, and cell-type interface maps so boundary curves and B2 contours align pixel-for-pixel. Cell-type colors automatically read `adata.uns[f"{color_key}_colors"]` when present.
+Always keep **identical** `grid_um`, `boundary_sigma_um`, `boundary_max_gap_um`, and `hotspot_table` across communication hotspots, smoothed module/gene spatial maps, and cell-type interface maps so boundary curves and B2 hotspot contours align pixel-for-pixel. Cell-type colors automatically read `adata.uns[f"{color_key}_colors"]` when present.
 
 ```python
 res = et.RunResult.load("results/coad_lr")
 d_res = res.get_direction("Fibroblast", "Epithelial")
 
-# 1. Communication smoothed hotspot map (RdYlGn_r + PowerNorm(0.58) + B2 contours with white halo)
+# 1. Communication smoothed hotspot map (RdYlGn_r + PowerNorm(0.58) + B2 hotspot contours with white halo)
 et.plot_lr_hotspot(
     adata, "PLAU", "PLAUR", direction_result=d_res, cluster_key="annotation",
     sigma_um=20.0, grid_um=10.0, min_local_density=0.02, mask_mode="pooled_density",
-    component_style="contour", component_options={"halo_color": "white"},
+    hotspot_style="contour", hotspot_options={"halo_color": "white"},
     boundary=False, output="figures/PLAU_PLAUR_all",
 )
 
-# 2. Signed module-score smoothed hotspot map (RdBu_r diverging, exact same B2 contours with black halo)
+# 2. Signed module-score smoothed spatial map (RdBu_r diverging, exact same B2 hotspot contours with black halo)
 mods = et.compute_module_scores(adata, {"Adhesion_Receptor": ["ITGB1", "PLAUR", "CD44"]})
-et.plot_module_hotspot(
+et.plot_module_spatial(
     adata, mods["Adhesion_Receptor"], clusters="Epithelial", cluster_key="annotation",
     interface_pair=("Fibroblast", "Epithelial"),
-    component_table=res.get_b2_components("Fibroblast", "Epithelial", "PLAU", "PLAUR"),
-    component_top_n=10, component_options={"halo_color": "black"},
+    hotspot_table=res.get_b2_hotspots("Fibroblast", "Epithelial", "PLAU", "PLAUR"),
+    hotspot_top_n=10, hotspot_options={"halo_color": "black"},
     sigma_um=20.0, grid_um=10.0, min_local_density=0.02, output="figures/adhesion_top10",
 )
 
-# 3. Spatial cell-type map on the exact same interface & B2 contours (auto-uses adata.uns colors)
+# 3. Spatial cell-type map on the exact same interface & B2 hotspot contours (auto-uses adata.uns colors)
 et.plot_cluster_interface(
     adata, "Fibroblast", "Epithelial", cluster_key="annotation", color_key="annotation",
-    show_components=True, component_table=res.get_b2_components("Fibroblast", "Epithelial", "PLAU", "PLAUR"),
-    component_color="red", boundary=True, boundary_scope="all",
+    show_hotspots=True, hotspot_table=res.get_b2_hotspots("Fibroblast", "Epithelial", "PLAU", "PLAUR"),
+    hotspot_color="red", boundary=True, boundary_scope="all",
     boundary_color="black", boundary_linewidth=0.8,
     boundary_halo_color="white", boundary_halo_linewidth=2.5,
     output="figures/interface_celltypes",

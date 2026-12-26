@@ -328,9 +328,9 @@ def _score_smoothed_b2(
     adjacency: csr_matrix,
     *,
     intensity_quantile: float = 0.80,
-    return_components: bool = True,
+    return_hotspots: bool = True,
 ) -> Tuple[float, List[Dict[str, Any]]]:
-    """Threshold smoothed 4D field and extract positive-residual hotspot components."""
+    """Threshold smoothed 4D field and extract positive-residual local hotspots."""
     residual = smoothed - smoothed_expected
     intensity = smoothed * inv_opportunity
     thr = float(np.quantile(intensity, intensity_quantile))
@@ -338,31 +338,31 @@ def _score_smoothed_b2(
     if active_ids.size == 0:
         return 0.0, []
 
-    n_comp, comp_lab = connected_components(
+    n_hot, hot_lab = connected_components(
         adjacency[active_ids][:, active_ids], directed=False, return_labels=True
     )
-    scores = np.bincount(comp_lab, weights=residual[active_ids] * inv_total_mass, minlength=n_comp)
+    scores = np.bincount(hot_lab, weights=residual[active_ids] * inv_total_mass, minlength=n_hot)
     max_val = float(scores.max())
-    if not return_components:
+    if not return_hotspots:
         return max_val, []
     order = np.argsort(-scores, kind="stable")
-    comps = [
-        {"node_ids": active_ids[comp_lab == cid], "statistic": float(scores[cid])}
-        for cid in order
+    hotspots = [
+        {"node_ids": active_ids[hot_lab == hid], "statistic": float(scores[hid])}
+        for hid in order
     ]
-    return max_val, comps
+    return max_val, hotspots
 
 
-def _scan_b2_components(
+def _scan_b2_hotspots(
     node_mass: np.ndarray,
     smoothed_expected: np.ndarray,
     total_mass: float,
     geometry: ProductGraphGeometry,
     *,
     intensity_quantile: float = 0.80,
-    return_components: bool = True,
+    return_hotspots: bool = True,
 ) -> Tuple[float, List[Dict[str, Any]]]:
-    """Smooth node mass on 4D product graph and extract positive-residual hotspot components."""
+    """Smooth node mass on 4D product graph and extract positive-residual local hotspots."""
     if total_mass <= 0.0 or geometry.n_nodes == 0:
         return 0.0, []
     if geometry.dense_inverse is not None:
@@ -377,7 +377,7 @@ def _scan_b2_components(
         1.0 / float(total_mass),
         geometry.adjacency,
         intensity_quantile=intensity_quantile,
-        return_components=return_components,
+        return_hotspots=return_hotspots,
     )
 
 
@@ -492,7 +492,7 @@ def _b2_batch_worker(batch_seeds: List[int]) -> np.ndarray:
             inv_total_mass,
             adjacency,
             intensity_quantile=intensity_quantile,
-            return_components=False,
+            return_hotspots=False,
         )
         out[col_i] = stat
     return out
@@ -512,13 +512,13 @@ def test_b2(
 ) -> Dict[str, Any]:
     """Run shared B2 local spatial hotspot test on one transport matrix."""
     if geometry.n_nodes == 0 or geometry.edge_rows.size == 0:
-        return {"global_pvalue": float("nan"), "observed_max_statistic": 0.0, "significant": False, "n_components": 0, "components": []}
+        return {"global_pvalue": float("nan"), "observed_max_statistic": 0.0, "significant": False, "n_hotspots": 0, "hotspots": []}
 
     mat = csr_matrix(transport)
     edge_weights = np.asarray(mat[geometry.edge_rows, geometry.edge_cols]).ravel().astype(np.float64)
     total_mass = float(edge_weights.sum())
     if total_mass <= 0.0:
-        return {"global_pvalue": float("nan"), "observed_max_statistic": 0.0, "significant": False, "n_components": 0, "components": []}
+        return {"global_pvalue": float("nan"), "observed_max_statistic": 0.0, "significant": False, "n_hotspots": 0, "hotspots": []}
 
     bin_count = np.bincount(geometry.edge_bins, minlength=geometry.n_bins)
     bin_mass = np.bincount(geometry.edge_bins, weights=edge_weights, minlength=geometry.n_bins)
@@ -537,14 +537,14 @@ def test_b2(
     smoothed_expected = init_sol[:, 0]
     inv_opp = 1.0 / np.maximum(geometry.smoothed_opportunity, 1e-14)
     inv_total_mass = 1.0 / total_mass
-    obs_max, raw_comps = _score_smoothed_b2(
+    obs_max, raw_hotspots = _score_smoothed_b2(
         init_sol[:, 1],
         smoothed_expected,
         inv_opp,
         inv_total_mass,
         geometry.adjacency,
         intensity_quantile=intensity_quantile,
-        return_components=True,
+        return_hotspots=True,
     )
 
     sparse_bins, dense_bins = _prepare_b2_bin_specs(geometry, edge_weights)
@@ -590,14 +590,14 @@ def test_b2(
 
     global_p = float((1 + np.count_nonzero(null_stats >= obs_max)) / (n_null_int + 1))
 
-    # Filter significant local hotspot components (preserving original 1-based scan_rank).
-    sig_components: List[Dict[str, Any]] = []
-    for scan_rank, comp in enumerate(raw_comps, start=1):
-        p_comp = float((1 + np.count_nonzero(null_stats >= comp["statistic"])) / (n_null_int + 1))
-        if p_comp > float(p_cutoff):
+    # Filter significant local hotspots (preserving original 1-based scan_rank).
+    sig_hotspots: List[Dict[str, Any]] = []
+    for scan_rank, hot in enumerate(raw_hotspots, start=1):
+        p_hot = float((1 + np.count_nonzero(null_stats >= hot["statistic"])) / (n_null_int + 1))
+        if p_hot > float(p_cutoff):
             continue
         node_set = np.zeros(geometry.n_nodes, dtype=bool)
-        node_set[comp["node_ids"]] = True
+        node_set[hot["node_ids"]] = True
         edge_mask = node_set[geometry.edge_to_node] & (edge_weights > 0.0)
         if not np.any(edge_mask):
             continue
@@ -607,16 +607,16 @@ def test_b2(
             continue
         s_obs = geometry.sender_indices[s_local]
         r_obs = geometry.receiver_indices[r_local]
-        sig_components.append({
+        sig_hotspots.append({
             "scan_rank": scan_rank,
-            "statistic": float(comp["statistic"]),
-            "pvalue": p_comp,
-            "n_nodes": int(comp["node_ids"].size),
+            "statistic": float(hot["statistic"]),
+            "pvalue": p_hot,
+            "n_nodes": int(hot["node_ids"].size),
             "n_sender": int(s_obs.size),
             "n_receiver": int(r_obs.size),
             "total_mass": float(edge_weights[edge_mask].sum()),
             "mass_fraction": float(edge_weights[edge_mask].sum() / total_mass),
-            "node_ids": comp["node_ids"].astype(np.int64),
+            "node_ids": hot["node_ids"].astype(np.int64),
             "sender_local_indices": s_local.astype(np.int64),
             "receiver_local_indices": r_local.astype(np.int64),
             "sender_obs_indices": s_obs.astype(np.int64),
@@ -629,9 +629,9 @@ def test_b2(
     return {
         "global_pvalue": global_p,
         "observed_max_statistic": float(obs_max),
-        "significant": bool(len(sig_components) > 0),
-        "n_components": len(sig_components),
-        "components": sig_components,
+        "significant": bool(len(sig_hotspots) > 0),
+        "n_hotspots": len(sig_hotspots),
+        "hotspots": sig_hotspots,
     }
 
 

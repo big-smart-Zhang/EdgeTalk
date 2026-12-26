@@ -218,48 +218,48 @@ def _attach_pair(ctx: SimpleNamespace, adata: Any, sender: str, receiver: str, c
     ctx.target_type = str(receiver)
 
 
-def _normalize_components(
+def _normalize_hotspots(
     adata: Any,
     ctx: SimpleNamespace,
-    component_source: Any,
+    hotspot_source: Any,
     *,
     rank_by: str = "transport_mass",
     top_n: Optional[int] = None,
 ) -> Optional[pd.DataFrame]:
-    """Normalize B2 components from DirectionResult list, saved B2 directory, or CSV table."""
-    if component_source is None:
+    """Normalize B2 hotspots from DirectionResult list, saved B2 directory, or CSV table."""
+    if hotspot_source is None:
         return None
     xy = ctx.coordinates
     rows: List[Dict[str, Any]] = []
     edges: Dict[int, pd.DataFrame] = {}
 
-    if isinstance(component_source, (list, tuple)):
-        for ordinal, comp in enumerate(component_source, start=1):
-            if float(comp.get("pvalue", 0.0)) > 0.05:
+    if isinstance(hotspot_source, (list, tuple)):
+        for ordinal, hot in enumerate(hotspot_source, start=1):
+            if float(hot.get("pvalue", 0.0)) > 0.05:
                 continue
-            s_obs = np.asarray(comp["sender_obs_indices"], dtype=np.int64)
-            r_obs = np.asarray(comp["receiver_obs_indices"], dtype=np.int64)
+            s_obs = np.asarray(hot["sender_obs_indices"], dtype=np.int64)
+            r_obs = np.asarray(hot["receiver_obs_indices"], dtype=np.int64)
             # Build participant edge table if edge_weights present, else uniform cell weights.
-            if "edge_sender_local" in comp and "edge_receiver_local" in comp and "edge_weights" in comp and hasattr(ctx, "source_ids"):
-                si = ctx.source_ids[np.asarray(comp["edge_sender_local"], dtype=np.int64)]
-                ri = ctx.target_ids[np.asarray(comp["edge_receiver_local"], dtype=np.int64)]
-                w = np.asarray(comp["edge_weights"], dtype=float)
+            if "edge_sender_local" in hot and "edge_receiver_local" in hot and "edge_weights" in hot and hasattr(ctx, "source_ids"):
+                si = ctx.source_ids[np.asarray(hot["edge_sender_local"], dtype=np.int64)]
+                ri = ctx.target_ids[np.asarray(hot["edge_receiver_local"], dtype=np.int64)]
+                w = np.asarray(hot["edge_weights"], dtype=float)
             else:
                 n = max(len(s_obs), len(r_obs))
                 si = np.resize(s_obs, n)
                 ri = np.resize(r_obs, n)
-                w = np.full(n, float(comp.get("total_mass", 1.0)) / max(n, 1), dtype=float)
+                w = np.full(n, float(hot.get("total_mass", 1.0)) / max(n, 1), dtype=float)
             pts = xy[np.unique(np.r_[s_obs, r_obs])]
             lo, hi = pts.min(axis=0), pts.max(axis=0)
             pad = max(0.2 * float(np.max(hi - lo)), 40.0)
-            orig_rank = int(comp.get("scan_rank", ordinal))
+            orig_rank = int(hot.get("scan_rank", ordinal))
             rows.append({
                 "original_rank": orig_rank,
-                "original_label": f"C{orig_rank}",
-                "transport_mass": float(comp.get("total_mass", w.sum())),
-                "pvalue": float(comp.get("pvalue", 0.0)),
-                "score": float(comp.get("statistic", comp.get("score", 0.0))),
-                "n_nodes": int(comp.get("n_nodes", len(comp.get("node_ids", ())))),
+                "original_label": f"H{orig_rank}",
+                "transport_mass": float(hot.get("total_mass", w.sum())),
+                "pvalue": float(hot.get("pvalue", 0.0)),
+                "score": float(hot.get("statistic", hot.get("score", 0.0))),
+                "n_nodes": int(hot.get("n_nodes", len(hot.get("node_ids", ())))),
                 "xmin": float(lo[0] - pad), "xmax": float(hi[0] + pad),
                 "ymin": float(lo[1] - pad), "ymax": float(hi[1] + pad),
             })
@@ -268,26 +268,25 @@ def _normalize_components(
                 "receiver_cell": ri, "receiver_x": xy[ri, 0], "receiver_y": xy[ri, 1],
                 "transport": w,
             })
-    elif isinstance(component_source, (str, Path)):
-        src = Path(component_source)
+    elif isinstance(hotspot_source, (str, Path)):
+        src = Path(hotspot_source)
         if src.is_dir():
             report = json.loads((src / "complete.json").read_text())
-            for ordinal, item in enumerate(report.get("components", []), start=1):
+            for ordinal, item in enumerate(report.get("hotspots", []), start=1):
                 if float(item.get("pvalue", 0.0)) > 0.05:
                     continue
-                # Support both release `component_01.npz` / `file` and frozen `component_0001.npz`.
                 candidates = []
                 if "file" in item:
                     candidates.append(src / item["file"])
                 rank_val = int(item.get("scan_rank", ordinal))
                 candidates.extend([
-                    src / f"component_{rank_val:02d}.npz",
-                    src / f"component_{ordinal:04d}.npz",
-                    src / f"component_{rank_val:04d}.npz",
+                    src / f"hotspot_{rank_val:02d}.npz",
+                    src / f"hotspot_{ordinal:04d}.npz",
+                    src / f"hotspot_{rank_val:04d}.npz",
                 ])
                 npz_path = next((p for p in candidates if p.is_file()), None)
                 if npz_path is None:
-                    raise FileNotFoundError(f"Component NPZ not found for rank {rank_val} in {src}")
+                    raise FileNotFoundError(f"Hotspot NPZ not found for rank {rank_val} in {src}")
                 with np.load(npz_path, allow_pickle=False) as f:
                     if "sender_obs" in f and "receiver_obs" in f and "transport" in f:
                         si, ri, w = f["sender_obs"].astype(np.int64), f["receiver_obs"].astype(np.int64), f["transport"].astype(float)
@@ -304,7 +303,7 @@ def _normalize_components(
                 pad = max(0.2 * float(np.max(hi - lo)), 40.0)
                 rows.append({
                     "original_rank": ordinal,
-                    "original_label": f"C{ordinal}",
+                    "original_label": f"H{ordinal}",
                     "transport_mass": float(w.sum()),
                     "pvalue": float(item.get("pvalue", 0.0)),
                     "score": float(item.get("score", item.get("statistic", 0.0))),
@@ -321,14 +320,14 @@ def _normalize_components(
             d = pd.read_csv(src)
             d = d.loc[(d["pvalue"] <= 0.05) & (d["n_nodes"] > 0)].copy()
             d = d.rename(columns={"rank": "original_rank"})
-            d["original_label"] = "C" + d["original_rank"].astype(str)
+            d["original_label"] = "H" + d["original_rank"].astype(str)
             d["xmin"] = d["box_x0"]
             d["xmax"] = d["box_x0"] + d["box_width"]
             d["ymin"] = d["box_y0"]
             d["ymax"] = d["box_y0"] + d["box_height"]
             rows = d.to_dict(orient="records")
     else:
-        raise TypeError("component_table must be a B2 directory, component list, or CSV path.")
+        raise TypeError("hotspot_table must be a B2 directory, hotspot list, or CSV path.")
 
     if not rows:
         return None
@@ -341,7 +340,7 @@ def _normalize_components(
         table = table.sort_values([rank_by, "original_rank"], ascending=[False, True], kind="stable")
     table = table.reset_index(drop=True)
     table.insert(0, "new_rank", np.arange(1, len(table) + 1))
-    table["new_label"] = "C" + table["new_rank"].astype(str)
+    table["new_label"] = "H" + table["new_rank"].astype(str)
     if edges:
         table.attrs["edge_tables"] = edges
     if top_n is not None:
@@ -351,7 +350,7 @@ def _normalize_components(
     return table
 
 
-def _clip_interface_near_components(
+def _clip_interface_near_hotspots(
     paths: Sequence[np.ndarray],
     boxes: Optional[pd.DataFrame],
     *,
@@ -394,7 +393,7 @@ def _draw_interface_with_halo(
     *,
     cluster_key: str,
     interface: Optional[InterfaceGeometry] = None,
-    components: Optional[pd.DataFrame] = None,
+    hotspots: Optional[pd.DataFrame] = None,
     scope: str = "all",
     sigma_um: float = 20.0,
     max_gap_um: float = 60.0,
@@ -418,8 +417,8 @@ def _draw_interface_with_halo(
             min_length_um=min_length_um,
         )
     paths = (
-        _clip_interface_near_components(interface.contours, components)
-        if (scope == "components" and components is not None)
+        _clip_interface_near_hotspots(interface.contours, hotspots)
+        if (scope == "hotspots" and hotspots is not None)
         else list(interface.contours)
     )
     if paths:
@@ -432,10 +431,10 @@ def _draw_interface_with_halo(
     return interface
 
 
-def _draw_component_overlay(
+def _draw_hotspot_overlay(
     ax: plt.Axes,
     ctx: SimpleNamespace,
-    components: Optional[pd.DataFrame],
+    hotspots: Optional[pd.DataFrame],
     *,
     style: str = "contour",
     weight: str = "density",
@@ -457,11 +456,11 @@ def _draw_component_overlay(
     halo_alpha: Optional[float] = None,
     color: Optional[str] = None,
 ) -> Tuple[List[Line2D], List[Dict[str, Any]]]:
-    """Draw exact COAD/IS smooth closed B2 component contours (or boxes) with crisp halo."""
-    if components is None or len(components) == 0:
+    """Draw exact COAD/IS smooth closed B2 hotspot contours (or boxes) with crisp halo."""
+    if hotspots is None or len(hotspots) == 0:
         return [], []
     if color is not None and not is_color_like(color):
-        raise ValueError(f"Invalid component_color: {color!r}")
+        raise ValueError(f"Invalid hotspot_color: {color!r}")
 
     if style == "contour":
         x0, x1, y0, y1 = ctx.extent
@@ -476,11 +475,11 @@ def _draw_component_overlay(
         allowed[(yc < ctx.ys[0]) | (yc > ctx.ys[-1]), :] = False
         allowed[:, (xc < ctx.xs[0]) | (xc > ctx.xs[-1])] = False
 
-    palette = plt.cm.tab10.colors if len(components) <= 10 else plt.cm.tab20.colors
+    palette = plt.cm.tab10.colors if len(hotspots) <= 10 else plt.cm.tab20.colors
     handles: List[Line2D] = []
     details: List[Dict[str, Any]] = []
 
-    for r in components.to_dict(orient="records"):
+    for r in hotspots.to_dict(orient="records"):
         rank = int(r["new_rank"])
         c_col = palette[(rank - 1) % len(palette)] if color is None else color
         if style == "box":
@@ -495,12 +494,12 @@ def _draw_component_overlay(
             ax.add_patch(patch)
             n_paths = 1
         else:
-            if "edge_tables" in components.attrs:
-                df_e = components.attrs["edge_tables"][int(r["original_rank"])]
+            if "edge_tables" in hotspots.attrs:
+                df_e = hotspots.attrs["edge_tables"][int(r["original_rank"])]
             elif edge_dir is not None:
-                df_e = pd.read_csv(Path(edge_dir) / f"component_{int(r['original_rank']):02d}_edges.csv.gz")
+                df_e = pd.read_csv(Path(edge_dir) / f"hotspot_{int(r['original_rank']):02d}_edges.csv.gz")
             else:
-                raise ValueError("component_style='contour' requires B2 edge tables or component_edges_dir.")
+                raise ValueError("hotspot_style='contour' requires B2 edge tables or hotspot_edges_dir.")
 
             srcs = []
             for role in ("sender", "receiver"):
@@ -605,13 +604,13 @@ def _render_smoothed_field(
     cmap: Optional[str] = None,
     gamma: float = 0.58,
     color_limits: Optional[Tuple[float, float]] = None,
-    component_table: Any = None,
-    component_edges_dir: Optional[str | Path] = None,
-    component_top_n: Optional[int] = None,
-    component_style: str = "contour",
+    hotspot_table: Any = None,
+    hotspot_edges_dir: Optional[str | Path] = None,
+    hotspot_top_n: Optional[int] = None,
+    hotspot_style: str = "contour",
     rank_by: str = "transport_mass",
-    component_options: Optional[Mapping[str, Any]] = None,
-    component_color: Optional[str] = None,
+    hotspot_options: Optional[Mapping[str, Any]] = None,
+    hotspot_color: Optional[str] = None,
     interface: Optional[InterfaceGeometry] = None,
     interface_pair: Optional[Tuple[str, str]] = None,
     cluster_key: str = "annotation",
@@ -635,11 +634,11 @@ def _render_smoothed_field(
 ) -> Dict[str, Any]:
     if interface_pair is not None:
         _attach_pair(ctx, adata, interface_pair[0], interface_pair[1], cluster_key)
-    components = _normalize_components(adata, ctx, component_table, rank_by=rank_by, top_n=component_top_n)
+    hotspots = _normalize_hotspots(adata, ctx, hotspot_table, rank_by=rank_by, top_n=hotspot_top_n)
     vals = ctx.field.compressed()
     if not vals.size:
         raise ValueError("No populated grid pixels with the current sigma_um / grid_um / min_local_density settings.")
-    resolved_scope = boundary_scope or ("components" if components is not None else "all")
+    resolved_scope = boundary_scope or ("hotspots" if hotspots is not None else "all")
 
     created = ax is None
     if created:
@@ -667,19 +666,19 @@ def _render_smoothed_field(
     if boundary or interface is not None:
         drawn_interface = _draw_interface_with_halo(
             ax, adata, ctx, cluster_key=cluster_key, interface=interface,
-            components=components, scope=resolved_scope,
+            hotspots=hotspots, scope=resolved_scope,
             sigma_um=boundary_sigma_um, max_gap_um=boundary_max_gap_um, min_length_um=boundary_min_length_um,
             color=boundary_color, linewidth=boundary_linewidth,
             halo_color=boundary_halo_color, halo_linewidth=boundary_halo_linewidth,
             alpha=boundary_alpha, halo_alpha=boundary_halo_alpha,
         )
 
-    overlay_opts = dict(component_options or {})
-    if component_color is not None:
-        overlay_opts["color"] = component_color
+    overlay_opts = dict(hotspot_options or {})
+    if hotspot_color is not None:
+        overlay_opts["color"] = hotspot_color
     details: List[Dict[str, Any]] = []
-    if components is not None:
-        # Preserve sender+receiver pooled tissue mask for component contours even when plotting receiver-only modules.
+    if hotspots is not None:
+        # Preserve sender+receiver pooled tissue mask for hotspot contours even when plotting receiver-only modules.
         from copy import copy
         overlay_ctx = copy(ctx)
         if hasattr(ctx, "source_ids") and hasattr(ctx, "target_ids"):
@@ -689,11 +688,11 @@ def _render_smoothed_field(
                 spatial_key=ctx.spatial_key, sigma_um=ctx.sigma_um, grid_um=ctx.grid_um,
                 min_local_density=ctx.min_local_density, mask_mode=ctx.mask_mode,
             ).valid_mask
-        handles, details = _draw_component_overlay(
-            ax, overlay_ctx, components, style=component_style, edge_dir=component_edges_dir, **overlay_opts
+        handles, details = _draw_hotspot_overlay(
+            ax, overlay_ctx, hotspots, style=hotspot_style, edge_dir=hotspot_edges_dir, **overlay_opts
         )
         ax.legend(
-            handles, components["new_label"].tolist(), title="Components",
+            handles, hotspots["new_label"].tolist(), title="Hotspots",
             loc="upper left", bbox_to_anchor=(1.18, 1.0), frameon=False,
             ncol=2 if len(handles) > 18 else 1,
         )
@@ -705,7 +704,7 @@ def _render_smoothed_field(
         "title": title, "label": cbar_label, "sigma_um": ctx.sigma_um, "grid_um": ctx.grid_um,
         "min_local_density": ctx.min_local_density, "mask_mode": ctx.mask_mode,
         "boundary": bool(boundary or interface is not None), "boundary_scope": resolved_scope,
-        "component_details": details, "signed": signed,
+        "hotspot_details": details, "signed": signed,
     }
     if output is not None and Path(output).suffix == "":
         Path(output).with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -713,7 +712,7 @@ def _render_smoothed_field(
         plt.close(fig)
     return {
         "pdf": pdf_p, "png": png_p, "fig": fig, "ax": ax,
-        "field": ctx.field, "context": ctx, "components": components,
+        "field": ctx.field, "context": ctx, "hotspots": hotspots,
         "interface": drawn_interface, "metadata": meta,
     }
 
@@ -742,13 +741,13 @@ def plot_lr_hotspot(
     grid_um: float = 10.0,
     min_local_density: float = 0.02,
     mask_mode: str = "pooled_density",
-    component_table: Any = None,
-    component_style: str = "contour",
-    component_top_n: Optional[int] = None,
+    hotspot_table: Any = None,
+    hotspot_style: str = "contour",
+    hotspot_top_n: Optional[int] = None,
     rank_by: str = "transport_mass",
-    component_color: Optional[str] = None,
-    component_options: Optional[Mapping[str, Any]] = None,
-    show_b2_contours: bool = True,
+    hotspot_color: Optional[str] = None,
+    hotspot_options: Optional[Mapping[str, Any]] = None,
+    show_hotspots: bool = True,
     boundary: bool = False,
     interface: Optional[InterfaceGeometry] = None,
     boundary_scope: Optional[str] = "all",
@@ -783,10 +782,10 @@ def plot_lr_hotspot(
             transport = direction_result.transport_matrices[(str(ligand), str(receptor))]
         si = direction_result.sender_obs_indices
         ri = direction_result.receiver_obs_indices
-        if component_table is None and show_b2_contours:
+        if hotspot_table is None and show_hotspots:
             b2 = direction_result.b2_results.get((str(ligand), str(receptor)))
-            if b2 and b2.get("components"):
-                component_table = b2["components"]
+            if b2 and b2.get("hotspots"):
+                hotspot_table = b2["hotspots"]
     else:
         if sender is None or receiver is None:
             raise ValueError("Provide either direction_result or explicit sender and receiver.")
@@ -820,9 +819,9 @@ def plot_lr_hotspot(
         adata, ctx,
         title=title or f"{sender} → {receiver} | {ligand}–{receptor}",
         cbar_label=cbar_label, signed=False, cmap=cmap, gamma=gamma, color_limits=color_limits,
-        component_table=component_table, component_style=component_style,
-        component_top_n=component_top_n, rank_by=rank_by,
-        component_options=component_options, component_color=component_color,
+        hotspot_table=hotspot_table, hotspot_style=hotspot_style,
+        hotspot_top_n=hotspot_top_n, rank_by=rank_by,
+        hotspot_options=hotspot_options, hotspot_color=hotspot_color,
         interface=interface, cluster_key=cluster_key, boundary=boundary,
         boundary_scope=boundary_scope, boundary_sigma_um=boundary_sigma_um,
         boundary_max_gap_um=boundary_max_gap_um, boundary_min_length_um=boundary_min_length_um,
@@ -845,11 +844,11 @@ def plot_communication_hotspot(
 
 
 # ---------------------------------------------------------------------------
-# 2. Single-gene and module-score smoothed hotspot maps (COAD nb09 / IS style)
+# 2. Single-gene and module-score smoothed spatial maps (COAD nb09 / IS style)
 # ---------------------------------------------------------------------------
 
 
-def plot_module_hotspot(
+def plot_module_spatial(
     adata: Any,
     score: str | pd.Series | np.ndarray,
     *,
@@ -868,7 +867,7 @@ def plot_module_hotspot(
     cbar_label: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Plot signed diverging Gaussian module-score hotspot map matching COAD nb09."""
+    """Plot signed diverging Gaussian module-score spatial map matching COAD nb09."""
     if isinstance(score, str):
         label, vals = score, pd.to_numeric(adata.obs[score], errors="coerce").to_numpy(dtype=float)
     elif isinstance(score, pd.Series):
@@ -893,7 +892,7 @@ def plot_module_hotspot(
     )
 
 
-def plot_gene_hotspot(
+def plot_gene_spatial(
     adata: Any,
     gene: str,
     *,
@@ -915,7 +914,7 @@ def plot_gene_hotspot(
     cbar_label: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Plot nonnegative Gaussian single-gene expression hotspot map."""
+    """Plot nonnegative Gaussian single-gene expression spatial map."""
     idx = _cluster_indices(adata, clusters, cluster_key)
     vals = _feature_vector(adata, gene, layer=layer)[idx]
     ctx = _build_pooled_context(
@@ -937,22 +936,22 @@ def plot_gene_hotspot(
     )
 
 
-def plot_feature_hotspot(
+def plot_feature_spatial(
     adata: Any,
     feature: str | pd.Series | np.ndarray,
     *,
     signed: Optional[bool] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Unified dispatcher for plot_gene_hotspot (nonnegative) and plot_module_hotspot (signed)."""
+    """Unified dispatcher for plot_gene_spatial (nonnegative) and plot_module_spatial (signed)."""
     if isinstance(feature, str) and not signed:
         if feature in adata.var_names:
-            return plot_gene_hotspot(adata, feature, **kwargs)
+            return plot_gene_spatial(adata, feature, **kwargs)
         if feature not in adata.obs:
             resolved, _ = resolve_gene_names(adata, {feature}, verbose=False)
             if feature in resolved:
-                return plot_gene_hotspot(adata, feature, **kwargs)
-    return plot_module_hotspot(adata, feature, **kwargs)
+                return plot_gene_spatial(adata, feature, **kwargs)
+    return plot_module_spatial(adata, feature, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -988,17 +987,17 @@ def plot_cluster_interface(
     boundary_halo_linewidth: float = 1.55,
     boundary_alpha: float = 0.76,
     boundary_halo_alpha: float = 0.75,
-    show_components: bool = False,
-    component_table: Any = None,
+    show_hotspots: bool = False,
+    hotspot_table: Any = None,
     direction_result: Optional[DirectionResult] = None,
     ligand: Optional[str] = None,
     receptor: Optional[str] = None,
-    component_top_n: Optional[int] = None,
+    hotspot_top_n: Optional[int] = None,
     rank_by: str = "transport_mass",
-    component_style: str = "contour",
-    component_edges_dir: Optional[str | Path] = None,
-    component_options: Optional[Mapping[str, Any]] = None,
-    component_color: Optional[str] = None,
+    hotspot_style: str = "contour",
+    hotspot_edges_dir: Optional[str | Path] = None,
+    hotspot_options: Optional[Mapping[str, Any]] = None,
+    hotspot_color: Optional[str] = None,
     point_size: float = 2.0,
     point_alpha: float = 0.85,
     invert_y: bool = True,
@@ -1013,11 +1012,11 @@ def plot_cluster_interface(
     if direction_result is not None:
         sender = sender or direction_result.sender_cluster
         receiver = receiver or direction_result.receiver_cluster
-        if component_table is None and ligand and receptor:
+        if hotspot_table is None and ligand and receptor:
             b2 = direction_result.b2_results.get((str(ligand), str(receptor)))
-            if b2 and b2.get("components"):
-                component_table = b2["components"]
-                show_components = True
+            if b2 and b2.get("hotspots"):
+                hotspot_table = b2["hotspots"]
+                show_hotspots = True
 
     if show_all_cells or sender is None or receiver is None:
         cells = np.arange(adata.n_obs, dtype=np.int64)
@@ -1035,9 +1034,9 @@ def plot_cluster_interface(
     if sender is not None and receiver is not None:
         _attach_pair(ctx, adata, sender, receiver, cluster_key)
 
-    components = None
-    if show_components or component_table is not None:
-        components = _normalize_components(adata, ctx, component_table, rank_by=rank_by, top_n=component_top_n)
+    hotspots = None
+    if show_hotspots or hotspot_table is not None:
+        hotspots = _normalize_hotspots(adata, ctx, hotspot_table, rank_by=rank_by, top_n=hotspot_top_n)
 
     key = cluster_key if color_key is None else color_key
     labels = adata.obs[key].iloc[cells]
@@ -1065,18 +1064,18 @@ def plot_cluster_interface(
     if (boundary or interface is not None) and (interface is not None or (sender is not None and receiver is not None)):
         drawn_iface = _draw_interface_with_halo(
             ax, adata, ctx, cluster_key=cluster_key, interface=interface,
-            components=components, scope=boundary_scope,
+            hotspots=hotspots, scope=boundary_scope,
             sigma_um=boundary_sigma_um, max_gap_um=boundary_max_gap_um, min_length_um=boundary_min_length_um,
             color=boundary_color, linewidth=boundary_linewidth,
             halo_color=boundary_halo_color, halo_linewidth=boundary_halo_linewidth,
             alpha=boundary_alpha, halo_alpha=boundary_halo_alpha,
         )
 
-    comp_handles, comp_details = [], []
-    if components is not None:
-        overlay_opts = dict(component_options or {})
-        if component_color is not None:
-            overlay_opts["color"] = component_color
+    hotspot_handles, hotspot_details = [], []
+    if hotspots is not None:
+        overlay_opts = dict(hotspot_options or {})
+        if hotspot_color is not None:
+            overlay_opts["color"] = hotspot_color
         overlay_ctx = ctx
         if hasattr(ctx, "source_ids") and hasattr(ctx, "target_ids") and show_all_cells:
             pooled = np.r_[ctx.source_ids, ctx.target_ids]
@@ -1085,15 +1084,15 @@ def plot_cluster_interface(
                 spatial_key=ctx.spatial_key, sigma_um=sigma_um, grid_um=grid_um,
                 min_local_density=min_local_density, mask_mode=mask_mode,
             )
-        comp_handles, comp_details = _draw_component_overlay(
-            ax, overlay_ctx, components, style=component_style, edge_dir=component_edges_dir, **overlay_opts
+        hotspot_handles, hotspot_details = _draw_hotspot_overlay(
+            ax, overlay_ctx, hotspots, style=hotspot_style, edge_dir=hotspot_edges_dir, **overlay_opts
         )
 
     ax.set_title(title or (f"{sender} ↔ {receiver} | {key}" if sender and receiver else f"Spatial cell types | {key}"))
     handles, leg_labels = ax.get_legend_handles_labels()
-    if comp_handles:
-        handles += comp_handles
-        leg_labels += components["new_label"].tolist()
+    if hotspot_handles:
+        handles += hotspot_handles
+        leg_labels += hotspots["new_label"].tolist()
     ax.legend(
         handles, leg_labels, title=key, loc="upper left", bbox_to_anchor=(1.02, 1.0),
         frameon=False, fontsize=8.5, ncol=2 if len(handles) > 20 else 1, markerscale=3.0,
@@ -1103,7 +1102,7 @@ def plot_cluster_interface(
         plt.close(fig)
     return {
         "pdf": pdf_p, "png": png_p, "fig": fig, "ax": ax,
-        "interface": drawn_iface, "components": components, "component_details": comp_details,
+        "interface": drawn_iface, "hotspots": hotspots, "hotspot_details": hotspot_details,
     }
 
 
@@ -1136,8 +1135,8 @@ def plot_cell_feature_spatial(
     boundary_linewidth: float = 0.8,
     boundary_halo_color: str = "white",
     boundary_halo_linewidth: float = 2.2,
-    component_table: Any = None,
-    component_color: Optional[str] = "#111111",
+    hotspot_table: Any = None,
+    hotspot_color: Optional[str] = "#111111",
     cmap: Optional[str | mpl.colors.Colormap] = None,
     vmax_quantile: float = 0.99,
     point_size: float = 1.6,
@@ -1222,9 +1221,9 @@ def plot_cell_feature_spatial(
             alpha=1.0, halo_alpha=0.95,
         )
 
-    if component_table is not None:
-        comps = _normalize_components(adata, ctx, component_table)
-        _draw_component_overlay(ax, ctx, comps, style="contour", color=component_color)
+    if hotspot_table is not None:
+        hots = _normalize_hotspots(adata, ctx, hotspot_table)
+        _draw_hotspot_overlay(ax, ctx, hots, style="contour", color=hotspot_color)
 
     if scale_bar_um is not None and scale_bar_um > 0:
         x0, x1, y0, y1 = ctx.extent
@@ -1816,9 +1815,9 @@ def plot_spatial_scatter_trend(
 __all__ = [
     "plot_lr_hotspot",
     "plot_communication_hotspot",
-    "plot_module_hotspot",
-    "plot_gene_hotspot",
-    "plot_feature_hotspot",
+    "plot_module_spatial",
+    "plot_gene_spatial",
+    "plot_feature_spatial",
     "plot_cluster_interface",
     "plot_interface_celltypes",
     "plot_cell_feature_spatial",

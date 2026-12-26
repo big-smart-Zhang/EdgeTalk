@@ -37,7 +37,7 @@ from .plotting import (
     plot_communication_chord,
     plot_communication_hotspot,
     plot_direction_summary_bars,
-    plot_feature_hotspot,
+    plot_feature_spatial,
     plot_gene_distance_profile,
     plot_hotspot_deg_volcano,
     plot_interface_celltypes,
@@ -650,14 +650,14 @@ def _cmd_plot(args: argparse.Namespace) -> int:
             grid_um=args.grid_um,
             min_local_density=args.min_local_density,
             boundary=args.boundary,
-            component_color=args.component_color,
-            component_top_n=args.component_top_n,
+            hotspot_color=args.hotspot_color,
+            hotspot_top_n=args.hotspot_top_n,
         )
         if args.kind == "celltypes":
-            b2 = run_res.get_b2_components(args.sender, args.receiver, args.sender_feature, args.receiver_feature) if (args.sender and args.receiver and args.sender_feature and args.receiver_feature) else None
+            b2 = run_res.get_b2_hotspots(args.sender, args.receiver, args.sender_feature, args.receiver_feature) if (args.sender and args.receiver and args.sender_feature and args.receiver_feature) else None
             plot_interface_celltypes(
                 adata, cluster_key=run_res.cluster_key, sender_label=args.sender, receiver_label=args.receiver,
-                component_table=b2, show_components=b2 is not None, save_path=args.pdf, **smooth_kw,
+                hotspot_table=b2, show_hotspots=b2 is not None, save_path=args.pdf, **smooth_kw,
             )
         elif args.kind == "hotspot":
             d_res = run_res.get_direction(args.sender, args.receiver)
@@ -666,19 +666,19 @@ def _cmd_plot(args: argparse.Namespace) -> int:
                 cluster_key=run_res.cluster_key, save_path=args.pdf, **smooth_kw,
             )
         elif args.kind == "feature":
-            b2 = run_res.get_b2_components(args.sender, args.receiver, args.sender_feature, args.receiver_feature) if (args.sender and args.receiver and args.sender_feature and args.receiver_feature) else None
+            b2 = run_res.get_b2_hotspots(args.sender, args.receiver, args.sender_feature, args.receiver_feature) if (args.sender and args.receiver and args.sender_feature and args.receiver_feature) else None
             iface_pair = (args.sender, args.receiver) if (args.sender and args.receiver) else None
             if args.module_genes:
                 genes = [g.strip() for g in args.module_genes.split(",") if g.strip()]
                 scores = compute_module_scores(adata, {args.feature or "Module": genes})
-                plot_feature_hotspot(
+                plot_feature_spatial(
                     adata, scores.iloc[:, 0], cluster_key=run_res.cluster_key,
-                    interface_pair=iface_pair, component_table=b2, save_path=args.pdf, **smooth_kw,
+                    interface_pair=iface_pair, hotspot_table=b2, save_path=args.pdf, **smooth_kw,
                 )
             else:
-                plot_feature_hotspot(
+                plot_feature_spatial(
                     adata, args.feature, cluster_key=run_res.cluster_key,
-                    interface_pair=iface_pair, component_table=b2, save_path=args.pdf, **smooth_kw,
+                    interface_pair=iface_pair, hotspot_table=b2, save_path=args.pdf, **smooth_kw,
                 )
     print(f"Saved plot to {args.pdf}")
     return 0
@@ -768,15 +768,15 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--sender-feature", default=None)
     pl.add_argument("--receiver-feature", default=None)
     pl.add_argument("--feature", default=None)
-    pl.add_argument("--module-genes", default=None, help="Comma-separated gene list for module score hotspot")
+    pl.add_argument("--module-genes", default=None, help="Comma-separated gene list for smoothed module score map")
     pl.add_argument("--spatial-unit", default=None, choices=("auto", "um", "nm", "mm", "pixel"))
     pl.add_argument("--um-per-pixel", type=float, default=None)
     pl.add_argument("--sigma-um", type=float, default=20.0, help="Gaussian smoothing sigma in um (default: 20)")
     pl.add_argument("--grid-um", type=float, default=10.0, help="Grid bin size in um (default: 10)")
     pl.add_argument("--min-local-density", type=float, default=0.02, help="Min pooled density mask threshold (default: 0.02)")
     pl.add_argument("--boundary", action="store_true", help="Overlay two-region density-equality boundary")
-    pl.add_argument("--component-color", default=None, help="Override B2 component contour color")
-    pl.add_argument("--component-top-n", type=int, default=None, help="Display only top-N B2 components")
+    pl.add_argument("--hotspot-color", default=None, help="Override B2 hotspot contour color")
+    pl.add_argument("--hotspot-top-n", type=int, default=None, help="Display only top-N B2 hotspots")
     pl.add_argument("--pdf", required=True)
     pl.set_defaults(func=_cmd_plot)
 
